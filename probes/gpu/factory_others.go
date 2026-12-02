@@ -18,6 +18,9 @@ import (
 // Config configures the GPU probe. It has no options yet.
 type Config struct{}
 
+// Validate checks the configuration; the gpu probe has no options.
+func (*Config) Validate() error { return nil }
+
 // NewFactory returns an extension.Factory for the gpu extension.
 // The gpu extension is only functional on Linux amd64/arm64.
 func NewFactory() extension.Factory {
