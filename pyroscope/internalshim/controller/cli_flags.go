@@ -37,6 +37,9 @@ const (
 
 	// This is the X in 2^(n + x) where n is the default hardcoded map size value
 	defaultArgMapScaleFactor = 0
+	// 1TB of executable address space. Mirrors the private maxArgMapScaleFactor
+	// of collector/config, which validates it.
+	maxArgMapScaleFactor = 8
 )
 
 // Help strings for command line arguments
@@ -50,7 +53,7 @@ var (
 	mapScaleFactorHelp = fmt.Sprintf("Scaling factor for eBPF map sizes. "+
 		"Every increase by 1 doubles the map size. Increase if you see eBPF map size errors. "+
 		"Default is %d corresponding to 4GB of executable address space, max is %d.",
-		defaultArgMapScaleFactor, config.MaxArgMapScaleFactor)
+		defaultArgMapScaleFactor, maxArgMapScaleFactor)
 	disableTLSHelp             = "Disable encryption for data in transit."
 	bpfVerifierLogLevelHelp    = "Log level of the eBPF verifier output (0,1,2). Default is 0."
 	versionHelp                = "Show version."
