@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
@@ -38,6 +39,8 @@ const (
 
 // SysConfigVars supports collecting system configuration information.
 type SysConfigVars struct {
+	with_debug_output          uint32
+	filter_min_process_age_ns  uint64
 	inverse_pac_mask           uint64
 	tpbase_offset              uint64
 	task_stack_offset          uint32
@@ -276,9 +279,14 @@ func parseBTF(vars *SysConfigVars, needTPBase, needProcessStartTime bool,
 }
 
 // executeSystemAnalysisBpfCode will execute given analysis program with the address argument.
+// For read_task_struct, the returned addr is the struct pt_regs pointer on the entry stack.
 func executeSystemAnalysisBpfCode(progSpec *cebpf.ProgramSpec, maps map[string]*cebpf.Map,
 	address libpf.SymbolValue, size int,
 ) (code []byte, addr uint64, err error) {
+	// Pin the thread so only its syscalls service the tid-guarded request.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	systemAnalysis := maps["system_analysis"]
 
 	maxSize := int(unsafe.Sizeof(support.SystemAnalysis{}.Code))
@@ -293,7 +301,7 @@ func executeSystemAnalysisBpfCode(progSpec *cebpf.ProgramSpec, maps map[string]*
 	data := support.SystemAnalysis{
 		Address: uint64(address),
 		Size:    uint32(size),
-		Pid:     uint32(os.Getpid()),
+		Tid:     uint32(unix.Gettid()),
 	}
 
 	if err = systemAnalysis.Update(unsafe.Pointer(&key0), unsafe.Pointer(&data),
@@ -332,7 +340,24 @@ func executeSystemAnalysisBpfCode(progSpec *cebpf.ProgramSpec, maps map[string]*
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to configure tracepoint: %v", err)
 	}
+	// The tracepoint services the request on entry of the next syscall of this
+	// pinned thread, which is the lookup below.
 	err = systemAnalysis.Lookup(unsafe.Pointer(&key0), unsafe.Pointer(&data))
+	if err == nil && data.Tid != 0 {
+		// We've seen occasional CI failures where this is missed: the
+		// multi-vCPU QEMU TCG emulation can be late in propagating the
+		// freshly patched tracepoint to the requesting vCPU, so back-to-back
+		// syscalls all execute inside the stale window. Retry the lookups for
+		// a bounded wall-clock time so at least one attempt runs after the
+		// propagation has landed.
+		start := time.Now()
+		for ; time.Since(start) < 250*time.Millisecond; time.Sleep(5 * time.Millisecond) {
+			if err = systemAnalysis.Lookup(unsafe.Pointer(&key0), unsafe.Pointer(&data)); err != nil || data.Tid == 0 {
+				break
+			}
+		}
+		log.Infof("System analysis needed retries, waited %v", time.Since(start))
+	}
 	_ = progLink.Close()
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to get analysis data: %v", err)
@@ -345,8 +370,8 @@ func executeSystemAnalysisBpfCode(progSpec *cebpf.ProgramSpec, maps map[string]*
 }
 
 func validateSystemAnalysisResult(data support.SystemAnalysis, address libpf.SymbolValue) error {
-	if data.Pid != 0 {
-		return fmt.Errorf("%w for pid %d at 0x%x", errSystemAnalysisNotHandled, data.Pid, address)
+	if data.Tid != 0 {
+		return fmt.Errorf("%w for tid %d at 0x%x", errSystemAnalysisNotHandled, data.Tid, address)
 	}
 
 	if data.Err != 0 {
@@ -509,7 +534,8 @@ func determineSysConfig(coll *cebpf.CollectionSpec, maps map[string]*cebpf.Map,
 	needTPBase := !interpretersConfig.Perl.IsDisabled() ||
 		!interpretersConfig.Python.IsDisabled() ||
 		!interpretersConfig.Ruby.IsDisabled() ||
-		!interpretersConfig.Go.IsLabelsDisabled()
+		!interpretersConfig.Go.IsLabelsDisabled() ||
+		!interpretersConfig.ThreadContext.IsDisabled()
 	err := parseBTF(vars, needTPBase, needProcessStartTime, pidNamespaceMode)
 	if err != nil {
 		if pidNamespaceMode == PIDNamespaceTranslationModeRecursive {
@@ -719,8 +745,10 @@ func loadRodataVars(coll *cebpf.CollectionSpec, kmod *kallsyms.Module, cfg *Conf
 	pidNamespaceMode := cfg.PIDNamespaceTranslationMode
 	pidNamespaceTranslation := pidNamespaceMode != PIDNamespaceTranslationModeNone
 
+	var withDebugOutput uint32
 	if cfg.VerboseMode {
-		if err := coll.Variables["with_debug_output"].Set(uint32(1)); err != nil {
+		withDebugOutput = 1
+		if err := coll.Variables["with_debug_output"].Set(withDebugOutput); err != nil {
 			return fmt.Errorf("failed to set debug output: %v", err)
 		}
 	}
@@ -783,7 +811,8 @@ func loadRodataVars(coll *cebpf.CollectionSpec, kmod *kallsyms.Module, cfg *Conf
 		return fmt.Errorf("failed to set ruby_skip_native_resume: %v", err)
 	}
 
-	if err := coll.Variables["filter_min_process_age_ns"].Set(uint64(cfg.FilterMinProcessAge.Nanoseconds())); err != nil {
+	filterMinProcessAgeNs := uint64(cfg.FilterMinProcessAge.Nanoseconds())
+	if err := coll.Variables["filter_min_process_age_ns"].Set(filterMinProcessAgeNs); err != nil {
 		return fmt.Errorf("failed to set filter_min_process_age_ns: %v", err)
 	}
 
@@ -798,10 +827,12 @@ func loadRodataVars(coll *cebpf.CollectionSpec, kmod *kallsyms.Module, cfg *Conf
 	}
 
 	rodataVars := SysConfigVars{
-		inverse_pac_mask:        ^pacMask,
-		pid_ns_translation_mode: ebpfMode,
-		target_pid_ns_dev:       targetPIDNamespaceDev,
-		target_pid_ns_inode:     targetPIDNamespaceInode,
+		with_debug_output:         withDebugOutput,
+		filter_min_process_age_ns: filterMinProcessAgeNs,
+		inverse_pac_mask:          ^pacMask,
+		pid_ns_translation_mode:   ebpfMode,
+		target_pid_ns_dev:         targetPIDNamespaceDev,
+		target_pid_ns_inode:       targetPIDNamespaceInode,
 	}
 	configureVMALookup(coll, cfg, &rodataVars)
 
@@ -861,17 +892,19 @@ func loadRodataVars(coll *cebpf.CollectionSpec, kmod *kallsyms.Module, cfg *Conf
 // eBPF programs can produce and writes each ID into the corresponding
 // RODATA variable.
 func setOriginIDs(coll *cebpf.CollectionSpec, cfg *Config, origins *originRegistry) error {
-	sampling, err := origins.Register(&samples.TypeMetadata{
-		SampleTypes: []samples.SampleType{{
-			Type: "samples",
-			Unit: "count",
-			Period: &samples.Period{
-				Type:  "cpu",
-				Unit:  "nanoseconds",
-				Value: 1e9 / int64(cfg.SamplesPerSecond),
-			},
-		}},
-		AppendValues: samples.AppendFirstContextValue,
+	sampling, err := origins.Register(&OriginEntry{
+		Meta: &samples.TypeMetadata{
+			SampleTypes: []samples.SampleType{{
+				Type: "samples",
+				Unit: "count",
+				Period: &samples.Period{
+					Type:  "cpu",
+					Unit:  "nanoseconds",
+					Value: 1e9 / int64(cfg.SamplesPerSecond),
+				},
+			}},
+			AppendValues: samples.AppendFirstContextValue,
+		},
 	})
 	if err != nil {
 		return err

@@ -395,10 +395,9 @@ typedef enum TracePrograms {
   NUM_TRACER_PROGS,
 } TracePrograms;
 
-// Maximum number of unique stack deltas needed on a system. This is based on
-// normal desktop /usr/bin/* and /usr/lib/*.so having about 9700 unique deltas.
-// Can be increased up to 2^15, see also STACK_DELTA_COMMAND_FLAG.
-#define UNWIND_INFO_MAX_ENTRIES 16384
+// Maximum number of unique stack deltas needed on a system. The maximum
+// we can use since STACK_DELTA_COMMAND_FLAG uses the top bit.
+#define UNWIND_INFO_MAX_ENTRIES 32768
 
 // TSDInfo contains data needed to extract Thread Specific Data (TSD) values
 typedef struct TSDInfo {
@@ -458,7 +457,10 @@ typedef struct PyProcInfo {
   // The address of the autoTLSkey variable
   u64 autoTLSKeyAddr;
   u64 noneStructAddr;
-  s16 tls_offset;
+  // Location of _Py_tss_gilstate on Python 3.15+. It is invalid if
+  // _Py_tss_gilstate was not found, or if it is in dynamic TLS and the DTV
+  // layout was not known when this was filled in.
+  TLSVarInfo tls_tstate;
   TSDInfo tsdInfo;
   // The Python object member offsets
   u8 PyThreadState_frame;
@@ -610,6 +612,19 @@ typedef struct __attribute__((packed)) SpanTraceInfo {
   SpanID span_id;
 } SpanTraceInfo;
 
+// Thread context buffer an instrumented process publishes through the
+// otel_thread_ctx_v1 thread-local, per OTEP #4947. The attribute payload
+// follows it.
+typedef struct __attribute__((packed)) ThreadContextBuf {
+  TraceID trace_id;
+  SpanID span_id;
+  // 0 while the writer is mid-update.
+  u8 valid;
+  u8 _reserved;
+  // Payload length in bytes.
+  u16 attrs_data_size;
+} ThreadContextBuf;
+
 typedef struct GolangLabel {
   u8 key[16];
   u8 val[48];
@@ -627,17 +642,30 @@ typedef struct GolangLabel {
 // Maximum size used for Go labels.
 #define MAX_GO_LABEL_DATA_SZ sizeof(GolangLabel[MAX_GO_LABELS])
 
-// Number of bytes reserved for data after frames, currently the thread
-// label and Go label sections. Sized to fit one full set of Go labels, to guarantee
-// a reasonable set of labels even if all of frame data is used.
-#define MAX_FRAME_TRAILER_DATA_SZ MAX_GO_LABEL_DATA_SZ
+// Maximum size used for thread context labels.
+// OTEP #4947 recommends keeping the entire thread context record within 640 bytes,
+// so this budget accommodates the recommended attribute payload.
+// https://github.com/open-telemetry/opentelemetry-specification/blob/main/oteps/profiles/4947-thread-ctx.md#thread-local-context-record
+#define MAX_THREAD_LABEL_DATA_SZ 640
+
+// Bytes reserved after frames, shared by thread context and Go labels. Usually,
+// a process should have only one of these label sources. The reserve is the
+// larger of their limits, guaranteeing one full payload from either source
+// even when frame data is full. Both sections can also use unused frame-data
+// space, so both usually fit when present.
+// unwind_stop writes Go labels first, since Go usually hosts the process.
+// Thread context labels use the remaining space and are omitted if their
+// payload, capped at MAX_THREAD_LABEL_DATA_SZ, does not fit.
+#define MAX_FRAME_TRAILER_DATA_SZ                                                                  \
+  (MAX_GO_LABEL_DATA_SZ > MAX_THREAD_LABEL_DATA_SZ ? MAX_GO_LABEL_DATA_SZ                          \
+                                                   : MAX_THREAD_LABEL_DATA_SZ)
 
 // The variable data portion of trace layout as:
 //   u64          context_value[];
 //   u64          kernel_frame[];
 //   u64          frame_data[];
-//   u8           thread_labels[];
 //   GolangLabel  golang_labels[];
+//   u8           thread_labels[];
 // The length of each dynamic portion is determined by the subsequent
 // Trace.*_end pointers. The _end pointers are byte aligned for accurate
 // length, but subsequent section start is aligned to 64-bits. Zero means absent.
@@ -674,8 +702,8 @@ typedef struct Trace {
   u16 context_value_end;
   u16 kernel_frame_end;
   u16 frame_data_end;
-  u16 thread_label_end;
   u16 golang_label_end;
+  u16 thread_label_end;
   u16 variable_data_end;
 
   // The number of (variable length) frames present.
@@ -986,12 +1014,48 @@ typedef struct UnwindInfo {
 //  7 bits  the difference to next 'addrLow'
 #define MERGEOPCODE_NEGATIVE 0x80
 
-// An array entry that we will bsearch into that keeps address and stack unwind
-// info, per executable.
+// StackDelta an array entry that we will bsearch into that keeps address and stack
+// unwind info, per executable.
 typedef struct StackDelta {
   u16 addrLow;    // the low 16-bits of the ELF virtual address to which this stack delta applies
   u16 unwindInfo; // index of UnwindInfo, or UNWIND_COMMAND_* if STACK_DELTA_COMMAND_FLAG is set
 } StackDelta;
+
+// StackDeltaPair is the ebpf array map entry for stack deltas: the kernel
+// rounds the element size up to 8 bytes, so pack two deltas into one element.
+typedef struct StackDeltaPair {
+  StackDelta first;
+  StackDelta second;
+} StackDeltaPair;
+
+// StackDeltaPageDesc locates the stack deltas of a single 64kB page in the
+// per-executable stack delta array. Page slices are padded to pair boundaries,
+// so the bsearch compares pair first elements only.
+typedef struct StackDeltaPageDesc {
+  u32 firstPair;    // absolute index of the first StackDeltaPair of the page slice
+  u16 numPairs;     // number of StackDeltaPair entries in the page slice
+  u16 fallbackInfo; // unwind info covering the addresses below the page's first own delta
+} StackDeltaPageDesc;
+
+_Static_assert(sizeof(struct StackDelta) == 4, "StackDelta must be a u16 pair");
+_Static_assert(
+  sizeof(struct StackDeltaPair) == 8, "StackDeltaPair must pack two StackDelta entries");
+_Static_assert(
+  sizeof(struct StackDeltaPageDesc) == sizeof(struct StackDeltaPair),
+  "StackDeltaPageDesc and StackDeltaPair sizes must equal");
+
+// StackDeltaMeta locates the stack delta data of an executable in the nested
+// stack delta maps: the inner map holds the page descriptors first, and the
+// stack delta pairs after them. All values fit 32 bits: the page numbers are
+// 64kB offsets of the user space text, and the mapID is bounded by
+// STACK_DELTA_BUCKET_LARGEST.
+typedef struct StackDeltaMeta {
+  u32 firstPage; // page number of the first StackDeltaPageDesc entry
+  u32 numPages;  // number of StackDeltaPageDesc entries
+  u32 mapID;     // outer map bucket that holds the inner map with the data
+} StackDeltaMeta;
+
+_Static_assert(sizeof(struct StackDeltaMeta) == 12, "StackDeltaMeta must pack to 12 bytes");
 
 // unwindInfo flag indicating that the value is UNWIND_COMMAND_* value and not an index to
 // the unwind info array.
@@ -1022,20 +1086,6 @@ typedef struct StackDelta {
 // into the goroutine's gobuf
 #define UNWIND_COMMAND_GO_MORESTACK  (STACK_DELTA_NATIVE_COMMAND_BIT | 6)
 
-// StackDeltaPageKey is the look up key for stack delta page map.
-typedef struct StackDeltaPageKey {
-  u64 fileID;
-  u64 page;
-} StackDeltaPageKey;
-
-// StackDeltaPageInfo contains information of stack delta page so the correct map
-// and range of StackDelta entries can be found.
-typedef struct StackDeltaPageInfo {
-  u32 firstDelta;
-  u16 numDeltas;
-  u16 mapID;
-} StackDeltaPageInfo;
-
 // Keep stack deltas in 64kB pages to limit search space and to fit the low address
 // bits into the addrLow field of struct StackDelta.
 #define STACK_DELTA_PAGE_BITS 16UL
@@ -1064,7 +1114,7 @@ typedef struct OffsetRange {
 typedef struct SystemAnalysis {
   u64 address;
   u32 size;
-  u32 pid;
+  u32 tid;
   s32 err;
   u8 code[128];
 } SystemAnalysis;
