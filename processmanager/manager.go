@@ -372,13 +372,16 @@ func (pm *ProcessManager) HandleTrace(bpfTrace *libpf.EbpfTrace, profileType *sa
 		TraceID:        bpfTrace.TraceID,
 		SpanID:         bpfTrace.SpanID,
 		ExtraMeta:      procMeta.ExtraMeta,
+		SampleAttrs:    bpfTrace.SampleAttrs,
 	}
 
 	pid := bpfTrace.PID
 	trace := &libpf.Trace{
-		Frames:       make(libpf.Frames, 0, len(bpfTrace.KernelFrames)+int(bpfTrace.NumFrames)),
+		Frames: make(libpf.Frames, 0,
+			len(bpfTrace.LeafFrames)+len(bpfTrace.KernelFrames)+int(bpfTrace.NumFrames)),
 		CustomLabels: bpfTrace.CustomLabels,
 	}
+	trace.Frames = append(trace.Frames, bpfTrace.LeafFrames...)
 
 	cacheMiss := uint64(0)
 	cacheHit := uint64(0)

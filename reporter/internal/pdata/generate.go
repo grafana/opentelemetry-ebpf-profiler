@@ -333,6 +333,10 @@ func (p *Pdata) setProfile(
 			attrMgr.AppendOptionalString(sample.AttributeIndices(), attrKey, value.String())
 		}
 
+		for _, kv := range sampleKey.SampleAttrs.ToSlice() {
+			attrMgr.AppendOptionalString(sample.AttributeIndices(), kv.Key, kv.Value.String())
+		}
+
 		if !profileType.OmitThreadContext {
 			attrMgr.AppendOptionalString(sample.AttributeIndices(),
 				semconv.ThreadNameKey, sampleKey.Comm.String())

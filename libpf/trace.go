@@ -9,6 +9,7 @@ import (
 	"unique"
 
 	"github.com/zeebo/xxh3"
+	"go.opentelemetry.io/otel/attribute"
 
 	"go.opentelemetry.io/ebpf-profiler/stringutil"
 )
@@ -204,6 +205,12 @@ type EbpfTrace struct {
 	Origin    uint16
 	TraceID   TraceID
 	SpanID    SpanID
+	// LeafFrames are frames a probe synthesizes above the unwound stack,
+	// such as the GPU kernel a launch caused. Leaf first.
+	LeafFrames Frames
+	// SampleAttrs are attributes a probe attaches to the sample, exported
+	// under their own keys, such as the hw.id of the GPU that did the work.
+	SampleAttrs attribute.Set
 }
 
 type EbpfFrame []uint64

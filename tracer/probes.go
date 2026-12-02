@@ -23,6 +23,7 @@ type ProbeContext struct {
 	maps             map[string]*cebpf.Map
 	sysVars          SysConfigVars
 	registerAttacher func(pm.ProbeAttacher) error
+	reportTrace      func(*libpf.EbpfTrace)
 	KernelSymbolizer *kallsyms.Symbolizer
 	reg              ProbeRegistrar
 	// maxConcurrentProgLoads caps how many eBPF programs are verified at once.
@@ -350,6 +351,14 @@ func (c *ProbeContext) RegisterCollectTrampoline(meta *samples.TypeMetadata, kin
 	}, nil
 }
 
+// ReportTrace symbolizes and reports a trace the probe built or held back,
+// e.g. a launch stack joined with the GPU work it caused, under trace.Origin.
+// It must not be called from a TraceHandlerHooks method, which already runs
+// inside trace handling.
+func (c *ProbeContext) ReportTrace(trace *libpf.EbpfTrace) {
+	c.reportTrace(trace)
+}
+
 // AddAttacher registers a per-process attacher with the process manager.
 // ProcessManager calls Match/Attach as new mappings appear and Detach on process exit.
 func (c *ProbeContext) AddAttacher(a pm.ProbeAttacher) error {
@@ -428,6 +437,7 @@ func (t *Tracer) Enable(ctx context.Context, p Probe) error {
 			t.processManager.RegisterProbeAttacher(a)
 			return nil
 		},
+		reportTrace:            t.HandleTrace,
 		KernelSymbolizer:       t.kernelSymbolizer,
 		maxConcurrentProgLoads: t.maxConcurrentProgLoads,
 	}

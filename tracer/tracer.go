@@ -175,6 +175,10 @@ type Tracer struct {
 	// tracePool is cache of libpf.EbpfTrace to avoid GC pressure
 	tracePool sync.Pool
 
+	// handleTraceMu serializes HandleTrace, which probes may call through
+	// ProbeContext.ReportTrace next to the trace handling goroutine.
+	handleTraceMu sync.Mutex
+
 	// triggerPIDProcessing is used as manual trigger channel to request immediate
 	// processing of pending PIDs. This is requested on notifications from eBPF code
 	// when process events take place (new, exit, unknown PC).
@@ -778,7 +782,8 @@ func loadAllMaps(coll *cebpf.CollectionSpec, cfg *Config,
 	noPrealloc := probeNoPrealloc()
 
 	for mapName, mapSpec := range coll.Maps {
-		if mapName == "sched_times" || mapName == "usdt_specs" || mapName == "ext_probe_value" {
+		switch mapName {
+		case "sched_times", "usdt_specs", "ext_probe_value", "gpu_events", "gpu_event_scratch":
 			// Probe-owned maps are created by their consuming probes on demand.
 			continue
 		}
@@ -1611,6 +1616,9 @@ func (t *Tracer) StartProbabilisticProfiling(ctx context.Context) {
 }
 
 func (t *Tracer) HandleTrace(bpfTrace *libpf.EbpfTrace) {
+	t.handleTraceMu.Lock()
+	defer t.handleTraceMu.Unlock()
+
 	// Handlers registered with the trace origin may consume traces before
 	// symbolization.
 	entry := t.origins.lookup(bpfTrace.Origin)

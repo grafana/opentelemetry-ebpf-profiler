@@ -29,6 +29,9 @@ type TraceEventMeta struct {
 	PID, TID      libpf.PID
 	SpanID        libpf.SpanID
 	TraceID       libpf.TraceID
+	// SampleAttrs are probe-provided sample attributes, see
+	// libpf.EbpfTrace.SampleAttrs.
+	SampleAttrs attribute.Set
 }
 
 // TraceEvents holds known information about a trace.
@@ -97,6 +100,8 @@ type SampleKey struct {
 
 	SpanID  libpf.SpanID
 	TraceID libpf.TraceID
+
+	SampleAttrs attribute.Set
 }
 
 // SampleType describes one profile emitted from an event type: what its

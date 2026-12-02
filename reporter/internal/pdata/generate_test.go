@@ -870,6 +870,49 @@ func TestOmitThreadContextDropsThreadAttrs(t *testing.T) {
 	}
 }
 
+func TestSampleAttrsAreExportedAsIs(t *testing.T) {
+	mapping := libpf.NewFrameMapping(libpf.FrameMappingData{
+		File: libpf.NewFrameMappingFile(libpf.FrameMappingFileData{
+			FileID: libpf.NewFileID(11, 12),
+		}),
+	})
+	frames := singleFrameTrace(libpf.NativeFrame, mapping, 0x1234, "", libpf.NullString, 0)
+	d, err := New(nil)
+	require.NoError(t, err)
+
+	profileType := &samples.TypeMetadata{
+		SampleTypes:  []samples.SampleType{{Type: "gpu_kernel_time", Unit: "nanoseconds"}},
+		ReportValues: true,
+	}
+	key := samples.SampleKey{SampleAttrs: attribute.NewSet(
+		attribute.String("hw.id", "GPU-ef7d1b2a-0a4b-1122-3344-556677889900"),
+		attribute.String("hw.vendor", "nvidia"),
+	)}
+	profiles, err := testGenerate(d, samples.TraceEventsTree{
+		{ExecutablePath: libpf.Intern("/bin/app")}: samples.ResourceToProfiles{
+			Events: map[*samples.TypeMetadata]samples.SampleToEvents{
+				profileType: {key: &samples.TraceEvents{
+					Frames:     frames,
+					Timestamps: []uint64{1},
+					Values:     []int64{100},
+				}},
+			},
+		},
+	}, "agent", "v1")
+	require.NoError(t, err)
+
+	dic := profiles.Dictionary()
+	sample := profiles.ResourceProfiles().At(0).ScopeProfiles().At(0).
+		Profiles().At(0).Samples().At(0)
+	got := map[string]string{}
+	for _, idx := range sample.AttributeIndices().AsRaw() {
+		attr := dic.AttributeTable().At(int(idx))
+		got[dic.StringTable().At(int(attr.KeyStrindex()))] = attr.Value().Str()
+	}
+	assert.Equal(t, "GPU-ef7d1b2a-0a4b-1122-3344-556677889900", got["hw.id"])
+	assert.Equal(t, "nvidia", got["hw.vendor"])
+}
+
 func TestStackTableOrder(t *testing.T) {
 	for _, tt := range []struct {
 		name   string

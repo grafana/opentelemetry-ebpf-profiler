@@ -92,6 +92,8 @@ func (b *baseReporter) ReportTraceEvent(trace *libpf.Trace, meta *samples.TraceE
 		SpanID:    meta.SpanID,
 		TraceID:   meta.TraceID,
 		ExtraMeta: extraMeta,
+
+		SampleAttrs: meta.SampleAttrs,
 	}
 	if events, exists := rtp.Events[meta.ProfileType][sampleKey]; exists {
 		values, err := appendEventValues(events.Values, meta)
