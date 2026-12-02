@@ -5,7 +5,6 @@
 .cache
 /.idea
 /go
-ebpf-profiler
 ci-kernels
 # Ignore target directory
 target/*

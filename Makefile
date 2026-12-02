@@ -1,8 +1,8 @@
 .PHONY: all all-common clean ebpf generate generate-collector test test-deps \
 	test-junit test-luajit-offsets protobuf docker-image agent license-check license-save \
 	integration-test-binaries \
-	codespell lint ebpf-profiler format format-ebpf format-go pprof-execs \
-	processctx-execs host-integration-tests \
+	codespell lint format format-ebpf format-go pprof-execs \
+	processctx-execs tlsvar-execs host-integration-tests \
 	pprof_1_23 pprof_1_24 pprof_1_24_cgo otelcol-ebpf-profiler \
 	rust-components rust-targets rust-tests vanity-import-check vanity-import-fix \
 	otel-from-tree otel-from-lib
@@ -58,13 +58,14 @@ MAKEFLAGS += -j$(shell nproc)
 
 JUNIT_OUT_DIR ?= /tmp/testresults
 
-all: ebpf-profiler
+all: otelcol-ebpf-profiler
 
 # Removes the go build cache and binaries in the current project
 clean:
 	@go clean -cache -i
 	@$(MAKE) -s -C support/ebpf clean
 	@$(MAKE) -C process/processcontext/integrationtests/testdata clean
+	@$(MAKE) -C tls/testdata clean
 	@chmod -Rf u+w go/ || true
 	@rm -rf go .cache support/*.test interpreter/go/integrationtests/pprof_1_*
 	@rm -f otelcol-ebpf-profiler cmd/otelcol-ebpf-profiler/{*.go,go.mod,go.sum} || true
@@ -81,9 +82,6 @@ generate-collector:
 	GOARCH=$(NATIVE_ARCH) go tool $(GO_TOOLS) builder \
 		--skip-compilation=true \
 		--config cmd/otelcol-ebpf-profiler/manifest.yaml
-
-ebpf-profiler: ebpf
-	go build -tags $(GO_TAGS)
 
 otelcol-ebpf-profiler: ebpf generate-collector
 	cd cmd/otelcol-ebpf-profiler/ && go build -tags "$(GO_TAGS)" -o ../../$@
@@ -164,10 +162,14 @@ TEST_INTEGRATION_BINARY_DIRS := tracer processmanager/ebpf kallsyms support inte
 processctx-execs:
 	$(MAKE) -C process/processcontext/integrationtests/testdata
 
+tlsvar-execs:
+	$(MAKE) -C tls/testdata
+
 # Host-only: the qemu initramfs cannot load shared libraries, which the
 # lib/dlopen testdata variants will need.
-host-integration-tests: processctx-execs
+host-integration-tests: processctx-execs tlsvar-execs
 	go test -exec sudo -v -tags host_integration ./process/processcontext/integrationtests/
+	go test -v -tags host_integration ./tls/
 
 pprof-execs: pprof_1_23 pprof_1_24 pprof_1_24_cgo pprof_1_24_cgo_pie pprof_stable pprof_stable_buildinfo_cgo pprof_stable_cgo pprof_stable_cgo_pie
 
