@@ -413,8 +413,11 @@ func (pm *ProcessManager) HandleTrace(bpfTrace *libpf.EbpfTrace, profileType *sa
 	}
 
 	pid := bpfTrace.PID
+	// The frame counts come from the kernel and only size the initial
+	// allocation, so bound them by the amount of frame data actually present.
 	trace := &libpf.Trace{
-		Frames:       make(libpf.Frames, 0, int(bpfTrace.NumKernelFrames)+int(bpfTrace.NumFrames)),
+		Frames: make(libpf.Frames, 0,
+			min(int(bpfTrace.NumKernelFrames)+int(bpfTrace.NumFrames), len(bpfTrace.FrameData))),
 		CustomLabels: bpfTrace.CustomLabels,
 	}
 
@@ -434,6 +437,19 @@ func (pm *ProcessManager) HandleTrace(bpfTrace *libpf.EbpfTrace, profileType *sa
 
 	userFrameData := bpfTrace.FrameData[numKernelFrames:]
 	for frames := libpf.EbpfFrame(userFrameData); len(frames) > 0; frames = frames[frames.Length():] {
+		// The frame length comes from the kernel. A zero length would never
+		// advance and a length past the end would overrun the frame data, so
+		// stop at the first corrupt frame header and keep what was parsed.
+		if frameLen := int(frames.Length()); frameLen == 0 || frameLen > len(frames) {
+			log.Errorf("Corrupt frame header 0x%x: length %d with %d words left",
+				frames[0], frameLen, len(frames))
+			if !pm.filterErrorFrames {
+				trace.Frames.Append(&libpf.Frame{
+					Type: libpf.UnknownFrame.Error(),
+				})
+			}
+			break
+		}
 		frame := frames[:frames.Length()]
 		if frame.Flags().Error() {
 			if !pm.filterErrorFrames {

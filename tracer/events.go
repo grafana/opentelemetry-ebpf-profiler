@@ -75,7 +75,11 @@ func (t *Tracer) handleGenericPID() {
 // C structure in the received data is transformed to a Go structure and the event
 // handler is invoked.
 func (t *Tracer) triggerReportEvent(data []byte) {
-	event := (*support.Event)(unsafe.Pointer(&data[0]))
+	if len(data) < int(unsafe.Sizeof(support.Event{})) {
+		log.Warnf("Dropping report event: %d bytes is too small", len(data))
+		return
+	}
+	event := (*support.Event)(unsafe.Pointer(unsafe.SliceData(data)))
 	switch event.Type {
 	case support.EventTypeGenericPID:
 		t.handleGenericPID()
@@ -220,7 +224,7 @@ func (t *Tracer) startTraceEventMonitor(ctx context.Context,
 				switch {
 				case err == nil:
 					// Fast path for no error.
-				case errors.Is(err, errOriginUnexpected):
+				case errors.Is(err, errOriginUnexpected), errors.Is(err, errRecordCorrupt):
 					log.Warnf("skip trace handling: %v", err)
 					continue
 				case errors.Is(err, errRecordTooSmall), errors.Is(err, errRecordUnexpectedSize):

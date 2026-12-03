@@ -1068,6 +1068,9 @@ var (
 	errRecordTooSmall       = errors.New("trace record too small")
 	errRecordUnexpectedSize = errors.New("unexpected record size")
 	errOriginUnexpected     = errors.New("unexpected origin")
+	// errRecordCorrupt is returned for a record of the expected size whose
+	// contents are inconsistent. Only that record is dropped.
+	errRecordCorrupt = errors.New("corrupt trace record")
 )
 
 // loadBpfTrace parses a raw BPF trace into a `host.Trace` instance.
@@ -1078,6 +1081,21 @@ func (t *Tracer) loadBpfTrace(raw []byte) (*libpf.EbpfTrace, error) {
 	}
 
 	ptr := (*support.Trace)(unsafe.Pointer(unsafe.SliceData(raw)))
+	if int(ptr.Frame_data_len) > len(libpf.EbpfTrace{}.FrameDataBuf) {
+		return nil, fmt.Errorf("frame data length %d > %d: %w", ptr.Frame_data_len,
+			len(libpf.EbpfTrace{}.FrameDataBuf), errRecordCorrupt)
+	}
+	if int(ptr.Custom_labels.Len) > len(ptr.Custom_labels.Labels) {
+		return nil, fmt.Errorf("custom label count %d > %d: %w", ptr.Custom_labels.Len,
+			len(ptr.Custom_labels.Labels), errRecordCorrupt)
+	}
+	if ptr.Num_kernel_frames > ptr.Frame_data_len {
+		return nil, fmt.Errorf("kernel frame count %d > %d: %w", ptr.Num_kernel_frames,
+			ptr.Frame_data_len, errRecordCorrupt)
+	}
+	if t.origins.lookup(ptr.Origin) == nil {
+		return nil, fmt.Errorf("origin %d: %w", ptr.Origin, errOriginUnexpected)
+	}
 	frameDataLen := int(ptr.Frame_data_len) * 8
 
 	// NOTE: can't do exact check here: kernel adds a few padding bytes to messages.
@@ -1099,10 +1117,6 @@ func (t *Tracer) loadBpfTrace(raw []byte) (*libpf.EbpfTrace, error) {
 		CpuID:            ptr.Cpu_id,
 	}
 
-	if t.origins.lookup(trace.Origin) == nil {
-		return nil, fmt.Errorf("origin %d: %w", trace.Origin, errOriginUnexpected)
-	}
-
 	if ptr.Custom_labels.Len > 0 {
 		trace.CustomLabels = make(map[libpf.String]libpf.String, int(ptr.Custom_labels.Len))
 		for i := 0; i < int(ptr.Custom_labels.Len); i++ {
@@ -1120,12 +1134,6 @@ func (t *Tracer) loadBpfTrace(raw []byte) (*libpf.EbpfTrace, error) {
 			}
 			trace.CustomLabels[key] = libpf.Intern(pfunsafe.ToString(valBytes))
 		}
-	}
-
-	numKernelFrames := int(ptr.Num_kernel_frames)
-	if numKernelFrames > int(ptr.Frame_data_len) {
-		return nil, fmt.Errorf("%d > %d: %w", numKernelFrames, ptr.Frame_data_len,
-			errRecordUnexpectedSize)
 	}
 
 	trace.NumFrames = ptr.Num_frames

@@ -250,7 +250,14 @@ func (f EbpfFrame) Data() uint64 {
 	return uint64(f[0]) & 0xfffffffffffff
 }
 
+// Variable returns the ndx-th variable word following the frame header.
+// The frame data comes from the kernel and a corrupted or truncated frame
+// may be shorter than its type implies, so out of range reads return 0
+// instead of panicking.
 func (f EbpfFrame) Variable(ndx int) uint64 {
+	if ndx < 0 || ndx+1 >= len(f) {
+		return 0
+	}
 	return f[ndx+1]
 }
 
