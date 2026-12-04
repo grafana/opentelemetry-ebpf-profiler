@@ -37,7 +37,7 @@ const (
 
 	// This is the X in 2^(n + x) where n is the default hardcoded map size value
 	defaultArgMapScaleFactor = 0
-	// 1TB of executable address space. Mirrors the private maxArgMapScaleFactor
+	// 1TB of executable address space. Mirrors the private maxMapScaleFactor
 	// of collector/config, which validates it.
 	maxArgMapScaleFactor = 8
 )
