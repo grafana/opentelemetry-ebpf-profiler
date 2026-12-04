@@ -535,8 +535,22 @@ static inline EBPF_INLINE void dbg_dump_log(PerCPURecord *record)
     if (record->dbg_log_ts[i] == 0) {
       continue;
     }
-    printt("DBGLOG t=%lu tid=%u what=%x", record->dbg_log_ts[i] / 1000 % 1000000000,
-           record->dbg_log_tid[i], record->dbg_log_what[i]);
+    u32 w    = record->dbg_log_what[i];
+    u32 kind = w >> 16;
+    u32 arg  = w & 0xffff;
+    u32 tid  = record->dbg_log_tid[i];
+    u64 t    = record->dbg_log_ts[i] / 1000 % 1000000000;
+    if (kind == DBG_LOG_BEGIN) {
+      printt("DBGLOG tid=%u origin=%u t=%lu BEGIN trace", tid, arg, t);
+    } else if (kind == DBG_LOG_END) {
+      printt("DBGLOG tid=%u frames=%u t=%lu END trace", tid, arg, t);
+    } else if ((arg & 0xff) == PROG_UNWIND_STOP) {
+      printt("DBGLOG tid=%u n=%u t=%lu TAILCALL -> unwind_stop", tid, arg >> 8, t);
+    } else if ((arg & 0xff) == PROG_UNWIND_NATIVE) {
+      printt("DBGLOG tid=%u n=%u t=%lu TAILCALL -> unwind_native", tid, arg >> 8, t);
+    } else {
+      printt("DBGLOG tid=%u n=%u t=%lu TAILCALL -> other prog", tid, arg >> 8, t);
+    }
   }
 }
 
