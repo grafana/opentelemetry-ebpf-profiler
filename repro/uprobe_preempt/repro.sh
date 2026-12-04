@@ -57,7 +57,7 @@ for _ in $(seq 1 120); do
     sudo grep -h DBG "$W/trace.log" | grep -F "$(printf "[%03d]" "$CPU")" | cut -c1-200 >"$W/trace.cpu.log" || true
     n=$(grep -n -m1 DBGCORRUPT "$W/trace.cpu.log" | cut -d: -f1 || true)
     if [[ -n $n ]]; then
-      sed -n "$((n > 4 ? n - 4 : 1)),$((n + 34))p" "$W/trace.cpu.log"
+      sed -n "$((n > 4 ? n - 4 : 1)),$((n + 70))p" "$W/trace.cpu.log"
     else
       head -${DBG_LINES:-40} "$W/trace.cpu.log"
     fi

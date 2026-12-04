@@ -966,9 +966,9 @@ typedef struct PerCPURecord {
   u8 dbg_busy;
   u8 dbg_reported;
   // Ring of the most recent events by any task using this record; dumped on corruption.
-  u64 dbg_log_ts[16];
-  u32 dbg_log_tid[16];
-  u32 dbg_log_what[16];
+  u64 dbg_log_ts[64];
+  u32 dbg_log_tid[64];
+  u32 dbg_log_what[64];
   u32 dbg_n;
 } PerCPURecord;
 

@@ -520,7 +520,7 @@ static inline EBPF_INLINE PerCPURecord *get_pristine_per_cpu_record()
 
 static inline EBPF_INLINE void dbg_log(PerCPURecord *record, u32 kind, u32 arg)
 {
-  u32 i                = record->dbg_n++ & 15;
+  u32 i                = record->dbg_n++ & 63;
   record->dbg_log_ts[i]   = bpf_ktime_get_ns();
   record->dbg_log_tid[i]  = (u32)bpf_get_current_pid_tgid();
   record->dbg_log_what[i] = kind << 16 | (arg & 0xffff);
@@ -530,8 +530,8 @@ static inline EBPF_INLINE void dbg_dump_log(PerCPURecord *record)
 {
   u32 n = record->dbg_n;
 #pragma unroll
-  for (u32 k = 0; k < 16; k++) {
-    u32 i = (n + k) & 15;
+  for (u32 k = 0; k < 64; k++) {
+    u32 i = (n + k) & 63;
     if (record->dbg_log_ts[i] == 0) {
       continue;
     }
@@ -1051,7 +1051,7 @@ static inline EBPF_INLINE void dbg_check_owner(PerCPURecord *record, int stage)
 
 static inline EBPF_INLINE int tail_call(void *ctx, PerCPURecord *record, int next)
 {
-  dbg_log(record, DBG_LOG_TAIL, (u32)next);
+  dbg_log(record, DBG_LOG_TAIL, ((u32)record->tailCalls << 8) | ((u32)next & 0xff));
   dbg_check_owner(record, next);
   if (record->tailCalls >= 29) {
     // The maximum tail call count we need to support on older kernels is 32. At this point
