@@ -480,6 +480,11 @@ static EBPF_INLINE int unwind_stop(struct pt_regs *ctx)
   Trace *trace       = &record->trace;
   UnwindState *state = &record->state;
 
+  dbg_check_owner(record, -1);
+  if (record->dbg_owner_tid == (u32)bpf_get_current_pid_tgid()) {
+    record->dbg_busy = 0;
+  }
+
   maybe_add_otel_span_trace_id(trace);
 
   // If the stack is otherwise empty, push an error for that: we should

@@ -27,7 +27,10 @@ service:
     profiles: {receivers: [profiling], exporters: [debug]}
 YAML
 
+sudo sh -c "echo \$\$ >'$W/trace.pid'; exec cat /sys/kernel/tracing/trace_pipe" >"$W/trace.log" 2>&1 &
+
 cleanup() {
+  [[ -s $W/trace.pid ]] && sudo kill "$(cat "$W/trace.pid")" 2>/dev/null || true
   kill "${TPID:-}" "${CLPID:-}" 2>/dev/null || true
   [[ -s $W/collector.pid ]] && sudo kill -INT "$(cat "$W/collector.pid")" 2>/dev/null || true
   wait 2>/dev/null || true
@@ -48,6 +51,9 @@ for _ in $(seq 1 120); do
   if line=$(grep -m1 -o -E 'Stop receiving traces: [^{]*|^panic: .*' "$W/collector.log" | sed 's/[[:space:]]*$//'); then
     echo "REPRODUCED: $line"
     echo "log: $W/collector.log"
+    sleep 1
+    echo "--- bpf trace_pipe (DBG lines) ---"
+    sudo grep -h DBG "$W/trace.log" | grep -F "$(printf "[%03d]" "$CPU")" | cut -c1-200 | head -${DBG_LINES:-40} || true
     exit 0
   fi
   sleep 0.5

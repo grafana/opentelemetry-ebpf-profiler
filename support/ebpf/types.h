@@ -957,6 +957,14 @@ typedef struct PerCPURecord {
   // usesAnonymousMappings is copied from the per-PID marker in
   // pid_page_to_mapping_info during trace initialization.
   bool usesAnonymousMappings;
+
+  // Debug bookkeeping for detecting clobbering of an in-flight unwind. These fields are
+  // deliberately not reset by get_pristine_per_cpu_record().
+  u64 dbg_owner_ktime;
+  u32 dbg_owner_tid;
+  u16 dbg_owner_origin;
+  u8 dbg_busy;
+  u8 dbg_reported;
 } PerCPURecord;
 
 // https://github.com/torvalds/linux/blob/e9a6fb0bcdd7609be6969112f3fbfcce3b1d4a7c/include/linux/percpu.h#L24C39-L24C47

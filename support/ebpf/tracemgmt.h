@@ -1010,8 +1010,21 @@ static inline EBPF_INLINE int get_next_unwinder_after_interpreter()
 
 // tail_call is a wrapper around bpf_tail_call() and ensures that the number of tail calls is not
 // reached while unwinding the stack.
+static inline EBPF_INLINE void dbg_check_owner(PerCPURecord *record, int stage)
+{
+  u32 cur = (u32)bpf_get_current_pid_tgid();
+  if (record->dbg_owner_tid != cur && !record->dbg_reported) {
+    record->dbg_reported = 1;
+    printt("DBGCORRUPT cpu=%u stage=%d tailCalls=%u",
+           bpf_get_smp_processor_id(), stage, record->tailCalls);
+    printt("DBGCORRUPT running tid=%u but record owned by tid=%u (origin=%u)",
+           cur, record->dbg_owner_tid, record->dbg_owner_origin);
+  }
+}
+
 static inline EBPF_INLINE int tail_call(void *ctx, PerCPURecord *record, int next)
 {
+  dbg_check_owner(record, next);
   if (record->tailCalls >= 29) {
     // The maximum tail call count we need to support on older kernels is 32. At this point
     // there is a chance that continuing unwinding the stack would further increase the number of
@@ -1183,6 +1196,17 @@ prepare_trace(u16 origin, u32 pid, u32 tid, u64 group_leader, u64 trace_timestam
     return NULL;
   }
 
+  PerCPURecord *prev = get_per_cpu_record();
+  if (prev && prev->dbg_busy && prev->dbg_owner_tid != tid) {
+    printt("DBGPREEMPT cpu=%u clobberer tid=%u origin=%u",
+           bpf_get_smp_processor_id(), tid, origin);
+    printt("DBGPREEMPT victim tid=%u origin=%u age_us=%lu",
+           prev->dbg_owner_tid, prev->dbg_owner_origin,
+           (trace_timestamp - prev->dbg_owner_ktime) / 1000);
+    printt("DBGPREEMPT victim progress tailCalls=%u frames=%u pc=%lx",
+           prev->tailCalls, prev->trace.num_frames, prev->state.pc);
+  }
+
   // The trace is reused on each call to this function so we have to reset the
   // variables used to maintain state.
   DEBUG_PRINT("Resetting CPU record");
@@ -1190,6 +1214,11 @@ prepare_trace(u16 origin, u32 pid, u32 tid, u64 group_leader, u64 trace_timestam
   if (!record) {
     return NULL;
   }
+  record->dbg_busy         = 1;
+  record->dbg_reported     = 0;
+  record->dbg_owner_tid    = tid;
+  record->dbg_owner_origin = origin;
+  record->dbg_owner_ktime  = trace_timestamp;
 
   Trace *trace  = &record->trace;
   trace->origin = origin;
@@ -1238,6 +1267,7 @@ unwind_trace(struct pt_regs *ctx, PerCPURecord *record, bool kernel_frames)
 
   PIDPageMappingInfo *pidInfo = pid_information(pid);
   if (!pidInfo) {
+    record->dbg_busy = 0;
     u64 pid_tgid = (u64)pid << 32 | trace->tid;
     if (report_pid(ctx, pid_tgid, RATELIMIT_ACTION_DEFAULT)) {
       increment_metric(metricID_NumProcNew);
