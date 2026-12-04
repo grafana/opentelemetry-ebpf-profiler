@@ -4,12 +4,9 @@ import (
 	"flag"
 	"fmt"
 
+	"go.opentelemetry.io/ebpf-profiler/collector/config"
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
 	"go.opentelemetry.io/ebpf-profiler/process"
-
-	"go.opentelemetry.io/collector/consumer/xconsumer"
-
-	"go.opentelemetry.io/ebpf-profiler/collector/config"
 	"go.opentelemetry.io/ebpf-profiler/pyroscope/dynamicprofiling"
 	"go.opentelemetry.io/ebpf-profiler/reporter"
 )
@@ -26,12 +23,8 @@ type Config struct {
 	// ProcessMetaEnrichers are optional hooks for enriching process metadata at
 	// process discovery and executable change time. Multiple enrichers are called in order.
 	ProcessMetaEnrichers []process.MetaEnricher
-	OnShutdown           func() error
 
-	// If ReporterFactory is set, it will be used to create a Reporter and set it as the Reporter field.
-	// Either ReporterFactory or Reporter must be set. If both are set, ReporterFactory will be used.
-	ReporterFactory func(cfg *reporter.Config, nextConsumer xconsumer.Profiles) (reporter.Reporter, error)
-	Reporter        reporter.Reporter
+	Reporter reporter.Reporter
 
 	Policy dynamicprofiling.Policy
 
