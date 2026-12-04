@@ -67,11 +67,6 @@ func (c *Controller) Start(ctx context.Context) error {
 	// Start periodic synchronization with the realtime clock
 	times.StartRealtimeSync(ctx, c.config.ClockSyncInterval)
 
-	err := c.reporter.Start(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to start reporter: %w", err)
-	}
-
 	envVars := libpf.Set[string]{}
 	for envVar := range strings.SplitSeq(c.config.IncludeEnvVars, ",") {
 		envVar = strings.TrimSpace(envVar)
@@ -94,6 +89,7 @@ func (c *Controller) Start(ctx context.Context) error {
 		KernelVersionCheck:          !c.config.NoKernelVersionCheck,
 		VerboseMode:                 c.config.VerboseMode,
 		BPFVerifierLogLevel:         uint32(c.config.BPFVerifierLogLevel),
+		MaxConcurrentProgLoads:      int(c.config.MaxConcurrentProgLoads),
 		ProbabilisticInterval:       c.config.ProbabilisticInterval,
 		ProbabilisticThreshold:      c.config.ProbabilisticThreshold,
 		Policy:                      c.config.Policy,
@@ -109,6 +105,14 @@ func (c *Controller) Start(ctx context.Context) error {
 	}
 	c.tracer = trc
 	log.Info("eBPF tracer loaded")
+
+	// Wire probe snapshot sources into the reporter before starting its
+	// collection loop.
+	c.reporter.SetSnapshotSource(trc)
+
+	if err := c.reporter.Start(ctx); err != nil {
+		return fmt.Errorf("failed to start reporter: %w", err)
+	}
 
 	now := time.Now()
 
@@ -148,9 +152,18 @@ func (c *Controller) Start(ctx context.Context) error {
 		log.Info("Attached prctl monitor")
 	}
 
-	if err := c.startTraceHandling(ctx, trc); err != nil {
-		return fmt.Errorf("failed to start trace handling: %w", err)
+	if err := trc.StartMapMonitors(ctx); err != nil {
+		return fmt.Errorf("failed to start map monitors: %w", err)
 	}
+
+	go func() {
+		select {
+		case <-trc.Done():
+			log.Errorf("Shutting down controller due to unrecoverable tracer error")
+			c.Shutdown()
+		case <-ctx.Done():
+		}
+	}()
 
 	return nil
 }
@@ -178,33 +191,4 @@ func (c *Controller) Shutdown() {
 // loaded automatically when probes is non-empty in the config.
 func (c *Controller) EnableProbe(ctx context.Context, p tracer.Probe) error {
 	return c.tracer.Enable(ctx, p)
-}
-
-func (c *Controller) startTraceHandling(ctx context.Context, trc *tracer.Tracer) error {
-	// Spawn monitors for the various result maps
-	traceCh := make(chan *libpf.EbpfTrace)
-
-	if err := trc.StartMapMonitors(ctx, traceCh); err != nil {
-		return fmt.Errorf("failed to start map monitors: %v", err)
-	}
-
-	go func() {
-		// Poll the output channels
-		for {
-			select {
-			case trace := <-traceCh:
-				if trace != nil {
-					trc.HandleTrace(trace)
-				}
-			case <-trc.Done():
-				log.Errorf("Shutting down controller due to unrecoverable tracer error")
-				c.Shutdown()
-				return
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-
-	return nil
 }

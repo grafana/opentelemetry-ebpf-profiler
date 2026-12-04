@@ -9,14 +9,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"math/rand/v2"
 	"os"
 	"path"
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -32,7 +30,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/internal/perfutil"
 	"go.opentelemetry.io/ebpf-profiler/interpreter/interpreterconfig"
 	"go.opentelemetry.io/ebpf-profiler/process"
-	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 
 	"go.opentelemetry.io/ebpf-profiler/kallsyms"
 	"go.opentelemetry.io/ebpf-profiler/libpf"
@@ -44,6 +41,7 @@ import (
 	pmebpf "go.opentelemetry.io/ebpf-profiler/processmanager/ebpf"
 	"go.opentelemetry.io/ebpf-profiler/pyroscope/dynamicprofiling"
 	"go.opentelemetry.io/ebpf-profiler/reporter"
+	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/rlimit"
 	"go.opentelemetry.io/ebpf-profiler/support"
 	"go.opentelemetry.io/ebpf-profiler/times"
@@ -172,8 +170,9 @@ type Tracer struct {
 	// associated eBPF maps.
 	processManager *pm.ProcessManager
 
-	// tracePool is cache of libpf.EbpfTrace to avoid GC pressure
-	tracePool sync.Pool
+	// traceReaderWG tracks the trace event reader goroutines; Close waits
+	// for them before stopping the process manager.
+	traceReaderWG sync.WaitGroup
 
 	// triggerPIDProcessing is used as manual trigger channel to request immediate
 	// processing of pending PIDs. This is requested on notifications from eBPF code
@@ -198,27 +197,21 @@ type Tracer struct {
 	// probabilisticThreshold holds the threshold for probabilistic profiling.
 	probabilisticThreshold uint
 
-	// customLabels validates custom label keys/values pulled from eBPF and
-	// tracks how many were dropped due to invalid UTF-8.
-	customLabels customLabelValidator
-
-	threadLabels threadLabelResolver
-
 	// sysConfigVars holds kernel struct offsets determined at startup, passed
 	// to custom probes via Enable so they can reference the same layout.
 	sysConfigVars SysConfigVars
 
-	// origins is the tracer-wide registry origin IDs are assigned from and
-	// profile type metadata is looked up by.
-	origins *originRegistry
+	// maxConcurrentProgLoads caps how many eBPF programs are verified at once,
+	// also when custom probes are loaded via Enable.
+	maxConcurrentProgLoads int
 
-	// preTraceHandlers maps origin ID to pre-trace handlers registered for
-	// that origin. Only traces with a matching origin are dispatched.
-	preTraceHandlers map[uint16][]PreTraceHandler
+	// origins is the registry of trace origin IDs and their metadata.
+	origins *pm.OriginRegistry
 
-	// postTraceHandlers maps origin ID to post-trace handlers registered for
-	// that origin. Only traces with a matching origin are dispatched.
-	postTraceHandlers map[uint16][]PostTraceHandler
+	// snapshotSources are probes that implement samples.SnapshotSource and produce
+	// additional profiles at each collection interval. Probes can be enabled
+	// while the reporter is already collecting snapshots, so access is guarded.
+	snapshotSources xsync.RWMutex[[]samples.SnapshotSource]
 
 	// done is closed when the tracer encounters an unrecoverable error.
 	// Use Done() to obtain a read-only channel for use in select statements.
@@ -268,6 +261,11 @@ type Config struct {
 	VerboseMode bool
 	// BPFVerifierLogLevel is the log level of the eBPF verifier output.
 	BPFVerifierLogLevel uint32
+	// MaxConcurrentProgLoads caps how many eBPF programs are loaded and verified
+	// concurrently. Since the memory used during verification is accounted to the
+	// profiler's memory cgroup, lowering this value can prevent OOM kills at startup
+	// when the limit is tight. A value of 0 selects the built-in default.
+	MaxConcurrentProgLoads int
 	// ProbabilisticInterval is the time interval for which probabilistic profiling will be enabled.
 	ProbabilisticInterval time.Duration
 	// ProbabilisticThreshold is the threshold for probabilistic profiling.
@@ -287,6 +285,9 @@ type Config struct {
 	// It supports None (disabled, default), Auto (translates recursively when kernel BTF
 	// layout is available, otherwise Exact), Exact, and Recursive (requires BTF).
 	PIDNamespaceTranslationMode PIDNamespaceTranslationMode
+	// SamplingTraceHooks overrides the sampling origin's default no-op
+	// hooks; meant for tests.
+	SamplingTraceHooks pm.TraceHandlerHooks
 }
 
 // hookPoint specifies the group and name of the hooked point in the kernel.
@@ -324,14 +325,6 @@ func schedProcessFreeHookName(progNames libpf.Set[string]) string {
 	return schedProcessFreeV2
 }
 
-func newTracePool() sync.Pool {
-	return sync.Pool{
-		New: func() any {
-			return &libpf.EbpfTrace{}
-		},
-	}
-}
-
 // NewTracer loads eBPF code and map definitions from the ELF module at the configured path.
 func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 	kernelSymbolizer, err := kallsyms.NewSymbolizer()
@@ -344,7 +337,7 @@ func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 		return nil, fmt.Errorf("failed to read kernel symbols: %v", err)
 	}
 
-	origins := &originRegistry{}
+	origins := &pm.OriginRegistry{}
 	var sysConfigVars SysConfigVars
 	// Based on includeTracers we decide later which are loaded into the kernel.
 	ebpfMaps, ebpfProgs, stackdeltaInnerMapSpec, err := initializeMapsAndPrograms(kmod, cfg, origins, &sysConfigVars)
@@ -359,7 +352,8 @@ func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 	}
 
 	lifecycleCtx, lifecycleCancel := context.WithCancel(ctx)
-	processManager, err := pm.New(lifecycleCtx, pm.Config{
+	// Tracer.Close stops the trace producers before processManager.Close().
+	processManager, err := pm.New(pm.Config{
 		InterpretersConfig:    cfg.InterpretersConfig,
 		MonitorInterval:       cfg.Intervals.MonitorInterval(),
 		ExecutableUnloadDelay: cfg.Intervals.ExecutableUnloadDelay(),
@@ -373,6 +367,7 @@ func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 		Policy:                cfg.Policy,
 		IncludeEnvVars:        cfg.IncludeEnvVars,
 		ProcessMetaEnrichers:  cfg.ProcessMetaEnrichers,
+		Origins:               origins,
 	})
 	if err != nil {
 		lifecycleCancel()
@@ -388,7 +383,6 @@ func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 		kernelSymbolizer:       kernelSymbolizer,
 		processManager:         processManager,
 		triggerPIDProcessing:   make(chan bool, 1),
-		tracePool:              newTracePool(),
 		pidEvents:              make(chan libpf.PIDTID, pidEventBufferSize),
 		ebpfMaps:               ebpfMaps,
 		ebpfProgs:              ebpfProgs,
@@ -401,8 +395,7 @@ func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 		done:                   make(chan libpf.Void),
 		origins:                origins,
 		sysConfigVars:          sysConfigVars,
-		preTraceHandlers:       make(map[uint16][]PreTraceHandler),
-		postTraceHandlers:      make(map[uint16][]PostTraceHandler),
+		maxConcurrentProgLoads: cfg.maxConcurrentProgLoads(),
 	}
 	tracer.mmapEventOnce = sync.OnceValue(func() error {
 		return tracer.startMmapEventMonitor(tracer.lifecycleCtx)
@@ -441,6 +434,8 @@ func (t *Tracer) Close() {
 	}
 	t.hooks.WUnlock(&h)
 
+	// Stop the trace event readers: they may still be submitting traces.
+	t.traceReaderWG.Wait()
 	t.processManager.Close()
 	t.kernelSymbolizer.Close()
 	t.signalDone()
@@ -448,7 +443,7 @@ func (t *Tracer) Close() {
 
 // initializeMapsAndPrograms loads the definitions for the eBPF maps and programs provided
 // by the embedded elf file and loads these into the kernel.
-func initializeMapsAndPrograms(kmod *kallsyms.Module, cfg *Config, origins *originRegistry,
+func initializeMapsAndPrograms(kmod *kallsyms.Module, cfg *Config, origins *pm.OriginRegistry,
 	sysVars *SysConfigVars,
 ) (
 	ebpfMaps map[string]*cebpf.Map, ebpfProgs map[string]*cebpf.Program,
@@ -549,10 +544,9 @@ func initializeMapsAndPrograms(kmod *kallsyms.Module, cfg *Config, origins *orig
 		}
 	}
 
-	// The perf and the probe unwinders refer to disjoint sets of program
-	// specifications ("perf_" and "kprobe_" prefixed), and the probe unwinders only
-	// depend on already loaded maps, not on the loaded perf programs. Collect the load
-	// jobs of both so that all of them are verified by the kernel concurrently.
+	// The perf and the probe unwinders verify the same program specifications and
+	// the probe unwinders only depend on already loaded maps. Collect the load jobs
+	// of both so that all of them are verified by the kernel concurrently.
 	var perfJobs, probeJobs []progEntry
 	perfJobs, err = perfUnwinderJobs(coll, ebpfMaps["perf_progs"], tailCallProgs)
 	if err != nil {
@@ -571,7 +565,7 @@ func initializeMapsAndPrograms(kmod *kallsyms.Module, cfg *Config, origins *orig
 	}
 
 	if err = loadPrograms(append(perfJobs, probeJobs...), cfg.BPFVerifierLogLevel,
-		ebpfProgs); err != nil {
+		cfg.maxConcurrentProgLoads(), ebpfProgs); err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to load unwinder eBPF programs: %v", err)
 	}
 
@@ -747,14 +741,13 @@ func loadAllMaps(coll *cebpf.CollectionSpec, cfg *Config,
 	const (
 		// The following sizes X are used as 2^X, and determined empirically.
 		// 1 million executable pages / 4GB of executable address space
-		pidPageMappingInfoSize   = 20
-		stackDeltaPageToInfoSize = 16
-		exeIDToStackDeltasSize   = 16
+		pidPageMappingInfoSize = 20
+		exeIDToStackDeltasSize = 16
 	)
 
 	adaption["pid_page_to_mapping_info"] = 1 << uint32(pidPageMappingInfoSize+cfg.MapScaleFactor)
 
-	adaption["stack_delta_page_to_info"] = 1 << uint32(stackDeltaPageToInfoSize+cfg.MapScaleFactor)
+	adaption["exe_id_to_stackdelta_meta"] = 1 << uint32(exeIDToStackDeltasSize+cfg.MapScaleFactor)
 
 	// Allow for 1s of 'burst' trace data (sizing by Trace length worst-case).
 	// As CPU hot-plugging during runtime is currently not supported use the number of online CPUs
@@ -775,8 +768,8 @@ func loadAllMaps(coll *cebpf.CollectionSpec, cfg *Config,
 	noPrealloc := probeNoPrealloc()
 
 	for mapName, mapSpec := range coll.Maps {
-		if mapName == "sched_times" {
-			// sched_times is owned by the off-CPU probe and created there on demand.
+		if mapName == "sched_times" || mapName == "usdt_specs" || mapName == "ext_probe_value" {
+			// Probe-owned maps are created by their consuming probes on demand.
 			continue
 		}
 		if mapName == obiSpanTracesMap {
@@ -846,6 +839,34 @@ func loadAllMaps(coll *cebpf.CollectionSpec, cfg *Config,
 	return nil
 }
 
+// progSpecForJob resolves the program specification for a load job. The typeless
+// programs are instantiated to the 'progType' requested.
+func progSpecForJob(coll *cebpf.CollectionSpec, job ProgLoaderHelper,
+	progType cebpf.ProgramType, namePrefix string,
+) (*cebpf.ProgramSpec, error) {
+	progSpec, ok := coll.Programs[job.Name]
+	if !ok {
+		return nil, fmt.Errorf("program %s does not exist", job.Name)
+	}
+	if strings.HasPrefix(progSpec.SectionName, "multi/") == job.NoTailCallTarget {
+		return nil, fmt.Errorf("program %s matched unexpected program section %s",
+			job.Name, progSpec.SectionName)
+	}
+	if job.NoTailCallTarget {
+		return progSpec, nil
+	}
+	// cilium/ebpf sets Type to UnspecifiedProgram for programs in 'multi/' sections.
+	// Rewrite the program type here. The perf event programs need only type update
+	// (other types are later modified for certain map references). So mutate
+	// the PerfEvent/ program in the collection to avoid an extra Copy().
+	if progType != cebpf.PerfEvent {
+		progSpec = progSpec.Copy()
+	}
+	progSpec.Type = progType
+	progSpec.Name = namePrefix + "_" + job.Name
+	return progSpec, nil
+}
+
 // perfUnwinderJobs collects the load jobs for all perf eBPF programs and their tail
 // call targets. It only prepares the jobs, it does not load anything into the kernel.
 func perfUnwinderJobs(coll *cebpf.CollectionSpec, tailcallMap *cebpf.Map,
@@ -878,14 +899,9 @@ func perfUnwinderJobs(coll *cebpf.CollectionSpec, tailcallMap *cebpf.Map,
 			continue
 		}
 
-		unwindProgName := unwindProg.Name
-		if !unwindProg.NoTailCallTarget {
-			unwindProgName = "perf_" + unwindProg.Name
-		}
-
-		progSpec, ok := coll.Programs[unwindProgName]
-		if !ok {
-			return nil, fmt.Errorf("program %s does not exist", unwindProgName)
+		progSpec, err := progSpecForJob(coll, unwindProg, cebpf.PerfEvent, "perf")
+		if err != nil {
+			return nil, err
 		}
 
 		jobs = append(jobs, progEntry{
@@ -919,12 +935,12 @@ func progArrayReferences(perfTailCallMapFD int, insns asm.Instructions) []int {
 	return insNos
 }
 
-// loadProbeUnwinders reuses large parts of perfUnwinderJobs. By default all eBPF programs
-// are written as perf event eBPF programs. loadProbeUnwinders dynamically rewrites the
-// specification of these programs to xProbe eBPF programs and adjusts tail call maps if needed.
+// loadProbeUnwinders reuses large parts of perfUnwinderJobs. Unwinder programs
+// live in the type-less "multi" section; the probe path loads kprobe-typed
+// alias copies and adjusts the tail call maps if needed.
 func loadProbeUnwinders(coll *cebpf.CollectionSpec, ebpfProgs map[string]*cebpf.Program,
 	tailcallMap *cebpf.Map, progs []ProgLoaderHelper,
-	bpfVerifierLogLevel uint32, perfTailCallMapFD int,
+	bpfVerifierLogLevel uint32, maxConcurrentLoads int, perfTailCallMapFD int,
 	perCPURecordsFD int, perCPURecordsKprobeMap *cebpf.Map,
 ) error {
 	jobs, err := probeUnwinderJobs(coll, tailcallMap, progs, perfTailCallMapFD,
@@ -932,7 +948,7 @@ func loadProbeUnwinders(coll *cebpf.CollectionSpec, ebpfProgs map[string]*cebpf.
 	if err != nil {
 		return err
 	}
-	return loadPrograms(jobs, bpfVerifierLogLevel, ebpfProgs)
+	return loadPrograms(jobs, bpfVerifierLogLevel, maxConcurrentLoads, ebpfProgs)
 }
 
 // probeUnwinderJobs rewrites the probe program specifications and collects their load
@@ -947,18 +963,13 @@ func probeUnwinderJobs(coll *cebpf.CollectionSpec, tailcallMap *cebpf.Map,
 			continue
 		}
 
-		unwindProgName := unwindProg.Name
-		if !unwindProg.NoTailCallTarget {
-			unwindProgName = "kprobe_" + unwindProg.Name
-		}
-
-		progSpec, ok := coll.Programs[unwindProgName]
-		if !ok {
-			return nil, fmt.Errorf("program %s does not exist", unwindProgName)
+		progSpec, err := progSpecForJob(coll, unwindProg, cebpf.Kprobe, "kprobe")
+		if err != nil {
+			return nil, err
 		}
 
 		// Skip rewriting tail call maps for external perf_event based probes.
-		if unwindProgName != "perf_event__external" {
+		if unwindProg.Name != "perf_event__external" {
 			// Replace the prog array for the tail calls.
 			insns := progArrayReferences(perfTailCallMapFD, progSpec.Instructions)
 			for _, ins := range insns {
@@ -1008,13 +1019,25 @@ type progEntry struct {
 	loadTime time.Duration
 }
 
-// maxConcurrentProgLoads caps how many eBPF programs are verified at once.
+// defaultMaxConcurrentProgLoads is the default for how many eBPF programs are
+// verified at once.
 //
 // While verifying a program, the kernel allocates temporary memory that is charged
 // to the memory cgroup of the profiler: up to ~9 MiB for the largest programs, and
 // ~80 MiB for all of them together. Four concurrent loads bound this to ~30 MiB,
 // independently of the number of CPUs, and already give most of the speedup.
-const maxConcurrentProgLoads = 4
+const defaultMaxConcurrentProgLoads = 4
+
+// maxConcurrentProgLoads returns the configured concurrency limit for loading
+// eBPF programs, falling back to defaultMaxConcurrentProgLoads if it is unset.
+func (cfg *Config) maxConcurrentProgLoads() int {
+	if cfg.MaxConcurrentProgLoads <= 0 {
+		log.Debugf("MaxConcurrentProgLoads is %d, falling back to %d",
+			cfg.MaxConcurrentProgLoads, defaultMaxConcurrentProgLoads)
+		return defaultMaxConcurrentProgLoads
+	}
+	return cfg.MaxConcurrentProgLoads
+}
 
 // loadPrograms loads the given eBPF programs into the kernel and populates the related
 // maps.
@@ -1023,7 +1046,10 @@ const maxConcurrentProgLoads = 4
 // program is verified independently of the others, so the programs are loaded
 // concurrently. Everything that mutates shared state (registering the programs and
 // updating the tail call maps) is done sequentially once all programs are loaded.
-func loadPrograms(jobs []progEntry, bpfVerifierLogLevel uint32,
+//
+// At most maxConcurrentLoads programs are loaded at the same time. Once a load fails,
+// loads that have not started yet are skipped, as the error is returned regardless.
+func loadPrograms(jobs []progEntry, bpfVerifierLogLevel uint32, maxConcurrentLoads int,
 	ebpfProgs map[string]*cebpf.Program,
 ) error {
 	if len(jobs) == 0 {
@@ -1057,11 +1083,19 @@ func loadPrograms(jobs []progEntry, bpfVerifierLogLevel uint32,
 		return len(b.progSpec.Instructions) - len(a.progSpec.Instructions)
 	})
 
-	eg := &errgroup.Group{}
-	eg.SetLimit(maxConcurrentProgLoads)
+	eg, ctx := errgroup.WithContext(context.Background())
+	eg.SetLimit(maxConcurrentLoads)
 	for i := range jobs {
+		if ctx.Err() != nil {
+			// A load already failed, so do not start any further loads.
+			break
+		}
 		job := &jobs[i]
 		eg.Go(func() error {
+			if ctx.Err() != nil {
+				// A load failed while this one was waiting for a free slot.
+				return nil
+			}
 			// Load the eBPF program into the kernel. If no error is returned,
 			// the eBPF program can be used/called/triggered from now on.
 			start := time.Now()
@@ -1088,6 +1122,9 @@ func loadPrograms(jobs []progEntry, bpfVerifierLogLevel uint32,
 		// the first failure in job order is logged in full and returned, and the
 		// others are summarized. Job order keeps the reported error independent of
 		// the order in which the loads happened to complete.
+		//
+		// Jobs that were skipped after the first failure have neither a program
+		// nor an error and are ignored.
 		var firstErr error
 		var alsoFailed []string
 		for i := range jobs {
@@ -1095,6 +1132,8 @@ func loadPrograms(jobs []progEntry, bpfVerifierLogLevel uint32,
 			switch {
 			case job.prog != nil:
 				job.prog.Close()
+			case job.err == nil:
+				continue
 			case firstErr == nil:
 				logLoadError(job.err)
 				firstErr = fmt.Errorf("failed to load %s: %w", job.progSpec.Name, job.err)
@@ -1248,120 +1287,9 @@ func (t *Tracer) eBPFMetricsCollector(
 	return metricsUpdates
 }
 
-// Various bpf trace handling related errors:
-var (
-	errRecordTooSmall       = errors.New("trace record too small")
-	errRecordUnexpectedSize = errors.New("unexpected record size")
-	errOriginUnexpected     = errors.New("unexpected origin")
-)
-
-type variableDataDecoder struct {
-	raw []uint8
-	dst []uint64
-	pos uint16
-}
-
-func (vd *variableDataDecoder) decodeBytes(end uint16, field string) ([]uint8, error) {
-	if end == 0 {
-		return nil, nil
-	}
-	if vd.pos > end || int(end) > len(vd.raw) {
-		return nil, fmt.Errorf("%s end %d: not in range [%d, %d]: %w",
-			field, end, vd.pos, len(vd.raw), errRecordUnexpectedSize)
-	}
-	data := vd.raw[vd.pos:end:end]
-	vd.pos = (end + 7) &^ 7
-	return data, nil
-}
-
-func (vd *variableDataDecoder) copyUint64(end uint16, field string) ([]uint64, error) {
-	val, err := vd.decodeBytes(end, field)
-	if val == nil {
-		return nil, err
-	}
-	n := len(val) / 8
-	if len(val)%8 != 0 || n > len(vd.dst) {
-		return nil, fmt.Errorf("%s copy fail (size %d, max %d): %w",
-			field, len(val), 8*len(vd.dst), errRecordUnexpectedSize)
-	}
-
-	src := unsafe.Slice((*uint64)(unsafe.Pointer(unsafe.SliceData(val))), n)
-	dst := vd.dst[:n:n]
-	copy(dst, src)
-	vd.dst = vd.dst[n:]
-	return dst, nil
-}
-
-// loadBpfTrace parses a raw BPF trace into a `host.Trace` instance.
-func (t *Tracer) loadBpfTrace(raw []byte) (*libpf.EbpfTrace, error) {
-	traceHeaderSize := int(support.Sizeof_TraceHeader)
-	if len(raw) < traceHeaderSize {
-		return nil, fmt.Errorf("%d < %d: %w", len(raw), traceHeaderSize, errRecordTooSmall)
-	}
-
-	ptr := (*support.Trace)(unsafe.Pointer(unsafe.SliceData(raw)))
-
-	// NOTE: can't do exact check here: kernel adds a few padding bytes to messages.
-	if len(raw) < traceHeaderSize+int(ptr.Variable_data_end) {
-		return nil, fmt.Errorf("%d < %d: %w", len(raw), traceHeaderSize+int(ptr.Variable_data_end),
-			errRecordUnexpectedSize)
-	}
-	variableData := raw[traceHeaderSize : traceHeaderSize+int(ptr.Variable_data_end)]
-
-	trace := t.tracePool.Get().(*libpf.EbpfTrace)
-	*trace = libpf.EbpfTrace{
-		Comm:      libpf.NewComm(ptr.Comm),
-		TraceID:   *(*libpf.TraceID)(unsafe.Pointer(&ptr.Trace_id)),
-		SpanID:    *(*libpf.SpanID)(unsafe.Pointer(&ptr.Span_id)),
-		PID:       libpf.PID(ptr.Pid),
-		TID:       libpf.PID(ptr.Tid),
-		Origin:    ptr.Origin,
-		KTime:     int64(ptr.Ktime),
-		CpuID:     ptr.Cpu_id,
-		NumFrames: ptr.Num_frames,
-	}
-
-	if t.origins.lookup(trace.Origin) == nil {
-		return nil, fmt.Errorf("origin %d: %w", trace.Origin, errOriginUnexpected)
-	}
-
-	vd := variableDataDecoder{raw: variableData, dst: trace.FrameDataBuf[:]}
-
-	// Context values precede the kernel/user frames; the region is empty for
-	// origins without a value.
-	var err error
-	trace.ContextValues, err = vd.copyUint64(ptr.Context_value_end, "context value")
-	if err != nil {
-		return nil, err
-	}
-
-	trace.KernelFrames, err = vd.copyUint64(ptr.Kernel_frame_end, "kernel_frame")
-	if err != nil {
-		return nil, err
-	}
-
-	trace.FrameData, err = vd.copyUint64(ptr.Frame_data_end, "frame")
-	if err != nil {
-		return nil, err
-	}
-
-	if payload, err := vd.decodeBytes(ptr.Thread_label_end, "thread label"); err != nil {
-		return nil, err
-	} else if len(payload) > 0 {
-		decoder := t.processManager.ThreadLabelDecoderForPID(trace.PID)
-		trace.CustomLabels = t.threadLabels.resolve(payload, decoder)
-	}
-	if labelData, err := vd.decodeBytes(ptr.Golang_label_end, "golang label"); err != nil {
-		return nil, err
-	} else if len(labelData) > 0 {
-		trace.CustomLabels = t.customLabels.decode(labelData, trace.CustomLabels)
-	}
-	return trace, nil
-}
-
 // StartMapMonitors starts goroutines for collecting metrics and monitoring eBPF
 // maps for tracepoints, new traces, trace count updates and unknown PCs.
-func (t *Tracer) StartMapMonitors(ctx context.Context, traceOutChan chan<- *libpf.EbpfTrace) error {
+func (t *Tracer) StartMapMonitors(ctx context.Context) error {
 	onlineCPUs, err := onlineCPUsOnce()
 	if err != nil {
 		return fmt.Errorf("failed to get online cpus: %w", err)
@@ -1374,7 +1302,7 @@ func (t *Tracer) StartMapMonitors(ctx context.Context, traceOutChan chan<- *libp
 	if err != nil {
 		return err
 	}
-	traceEventMetricCollector, err := t.startTraceEventMonitor(ctx, traceOutChan)
+	traceEventMetricCollector, err := t.startTraceEventMonitor(ctx)
 	if err != nil {
 		return err
 	}
@@ -1392,7 +1320,11 @@ func (t *Tracer) StartMapMonitors(ctx context.Context, traceOutChan chan<- *libp
 
 			for _, pidTid := range pidEvents {
 				log.Debugf("=> %v", pidTid)
-				t.pidEvents <- pidTid
+				select {
+				case t.pidEvents <- pidTid:
+				case <-ctx.Done():
+					return false
+				}
 			}
 
 			// Keep the underlying array alive to avoid GC pressure
@@ -1413,8 +1345,6 @@ func (t *Tracer) StartMapMonitors(ctx context.Context, traceOutChan chan<- *libp
 			metrics.AddSlice(eventMetricCollector())
 			metrics.AddSlice(traceEventMetricCollector())
 			metrics.AddSlice(t.eBPFMetricsCollector(translateIDs, previousMetricValue))
-			metrics.AddSlice(t.customLabels.getAndResetMetrics())
-			metrics.AddSlice(t.threadLabels.getAndResetMetrics())
 		})
 	}
 
@@ -1552,62 +1482,4 @@ func (t *Tracer) StartProbabilisticProfiling(ctx context.Context) {
 	periodiccaller.Start(ctx, t.probabilisticInterval, func() {
 		t.probabilisticProfile(t.probabilisticInterval, t.probabilisticThreshold)
 	})
-}
-
-func (t *Tracer) HandleTrace(bpfTrace *libpf.EbpfTrace) {
-	// Pre-handlers gated by origin may consume traces before symbolization.
-	for _, h := range t.preTraceHandlers[bpfTrace.Origin] {
-		if !h.PreHandleTrace(bpfTrace) {
-			t.tracePool.Put(bpfTrace)
-			return
-		}
-	}
-
-	origin := bpfTrace.Origin
-	trace := t.processManager.HandleTrace(bpfTrace, t.origins.lookup(origin))
-	t.tracePool.Put(bpfTrace)
-
-	// Post-handlers gated by origin receive the symbolized result.
-	for _, h := range t.postTraceHandlers[origin] {
-		h.PostHandleTrace(trace)
-	}
-}
-
-// originRegistry is the tracer-wide registry origin IDs are assigned from
-// and profile type metadata is looked up by. IDs are handed out by
-// atomically incrementing lastID, which guarantees they never collide, even
-// when profile types are registered dynamically after load time.
-type originRegistry struct {
-	// lastID is the most recently assigned origin ID.
-	lastID atomic.Uint32
-
-	// types maps a trace origin (uint16) to its *samples.TypeMetadata.
-	types sync.Map
-}
-
-// Register hands out a fresh origin ID and stores metadata for it, keyed by
-// that ID.
-func (r *originRegistry) Register(metadata *samples.TypeMetadata) (uint16, error) {
-	if len(metadata.SampleTypes) == 0 {
-		return 0, fmt.Errorf("origin registry entry needs at least one sample type")
-	}
-	if metadata.AppendValues == nil {
-		return 0, fmt.Errorf("origin registry entry needs AppendValues")
-	}
-	if last := r.lastID.Load(); last >= math.MaxUint16 {
-		return 0, fmt.Errorf("maximum number of origin registry entries exceeded")
-	}
-	id := uint16(r.lastID.Add(1))
-	r.types.Store(id, metadata)
-	return id, nil
-}
-
-// lookup returns the profile type metadata registered for origin, or nil if
-// origin is unknown.
-func (r *originRegistry) lookup(origin uint16) *samples.TypeMetadata {
-	v, ok := r.types.Load(origin)
-	if !ok {
-		return nil
-	}
-	return v.(*samples.TypeMetadata)
 }

@@ -7,29 +7,6 @@
 #include "frametypes.h"
 #include "types.h"
 
-#if defined(TESTING_COREDUMP)
-
-  #define MULTI_USE_FUNC(func_name)
-
-#else // TESTING_COREDUMP
-
-  // MULTI_USE_FUNC generates perf event and kprobe eBPF programs
-  // for a given function.
-  #define MULTI_USE_FUNC(func_name)                                                                \
-    SEC("perf_event/" #func_name)                                                                  \
-    static int EBPF_INLINE perf_##func_name(struct pt_regs *ctx)                                   \
-    {                                                                                              \
-      return func_name(ctx);                                                                       \
-    }                                                                                              \
-                                                                                                   \
-    SEC("kprobe/" #func_name)                                                                      \
-    static int EBPF_INLINE kprobe_##func_name(struct pt_regs *ctx)                                 \
-    {                                                                                              \
-      return func_name(ctx);                                                                       \
-    }
-
-#endif // TESTING_COREDUMP
-
 #define DEBUG_UNWIND_STATE(state)                                                                  \
   DEBUG_PRINT("pc: %lx sp: %lx fp: %lx", (state)->pc, (state)->sp, (state)->fp)
 
@@ -523,8 +500,8 @@ static inline EBPF_INLINE PerCPURecord *get_pristine_per_cpu_record()
   trace->context_value_end = 0;
   trace->kernel_frame_end  = 0;
   trace->frame_data_end    = 0;
-  trace->thread_label_end  = 0;
   trace->golang_label_end  = 0;
+  trace->thread_label_end  = 0;
   trace->variable_data_end = 0;
   trace->num_frames        = 0;
   trace->pid               = 0;
@@ -637,6 +614,11 @@ static inline EBPF_INLINE bool unwinder_unwind_frame_pointer(UnwindState *state)
 static inline EBPF_INLINE void *reserve_variable_data(Trace *trace, u16 alloc_sz, u16 reserve_sz)
 {
   u16 index = trace->variable_data_end;
+  // Older verifiers need a constant bound before comparing against a variable
+  // allocation size.
+  if (index > sizeof(trace->variable_data)) {
+    return NULL;
+  }
   if (index > sizeof(trace->variable_data) - alloc_sz - reserve_sz) {
     return NULL;
   }
