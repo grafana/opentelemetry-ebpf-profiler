@@ -965,6 +965,11 @@ typedef struct PerCPURecord {
   u16 dbg_owner_origin;
   u8 dbg_busy;
   u8 dbg_reported;
+  // Ring of the most recent events by any task using this record; dumped on corruption.
+  u64 dbg_log_ts[16];
+  u32 dbg_log_tid[16];
+  u32 dbg_log_what[16];
+  u32 dbg_n;
 } PerCPURecord;
 
 // https://github.com/torvalds/linux/blob/e9a6fb0bcdd7609be6969112f3fbfcce3b1d4a7c/include/linux/percpu.h#L24C39-L24C47

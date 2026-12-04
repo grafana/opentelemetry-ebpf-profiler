@@ -514,6 +514,32 @@ static inline EBPF_INLINE PerCPURecord *get_pristine_per_cpu_record()
   return record;
 }
 
+#define DBG_LOG_BEGIN 1
+#define DBG_LOG_TAIL  2
+#define DBG_LOG_END   3
+
+static inline EBPF_INLINE void dbg_log(PerCPURecord *record, u32 kind, u32 arg)
+{
+  u32 i                = record->dbg_n++ & 15;
+  record->dbg_log_ts[i]   = bpf_ktime_get_ns();
+  record->dbg_log_tid[i]  = (u32)bpf_get_current_pid_tgid();
+  record->dbg_log_what[i] = kind << 16 | (arg & 0xffff);
+}
+
+static inline EBPF_INLINE void dbg_dump_log(PerCPURecord *record)
+{
+  u32 n = record->dbg_n;
+#pragma unroll
+  for (u32 k = 0; k < 16; k++) {
+    u32 i = (n + k) & 15;
+    if (record->dbg_log_ts[i] == 0) {
+      continue;
+    }
+    printt("DBGLOG t=%lu tid=%u what=%x", record->dbg_log_ts[i] / 1000 % 1000000000,
+           record->dbg_log_tid[i], record->dbg_log_what[i]);
+  }
+}
+
 // unwinder_is_done checks if a given unwinder program is done for the trace
 // extraction round.
 static inline EBPF_INLINE bool unwinder_is_done(const PerCPURecord *record, int unwinder)
@@ -1019,11 +1045,13 @@ static inline EBPF_INLINE void dbg_check_owner(PerCPURecord *record, int stage)
            bpf_get_smp_processor_id(), stage, record->tailCalls);
     printt("DBGCORRUPT running tid=%u but record owned by tid=%u (origin=%u)",
            cur, record->dbg_owner_tid, record->dbg_owner_origin);
+    dbg_dump_log(record);
   }
 }
 
 static inline EBPF_INLINE int tail_call(void *ctx, PerCPURecord *record, int next)
 {
+  dbg_log(record, DBG_LOG_TAIL, (u32)next);
   dbg_check_owner(record, next);
   if (record->tailCalls >= 29) {
     // The maximum tail call count we need to support on older kernels is 32. At this point
@@ -1214,6 +1242,7 @@ prepare_trace(u16 origin, u32 pid, u32 tid, u64 group_leader, u64 trace_timestam
   if (!record) {
     return NULL;
   }
+  dbg_log(record, 1, origin);
   record->dbg_busy         = 1;
   record->dbg_reported     = 0;
   record->dbg_owner_tid    = tid;
