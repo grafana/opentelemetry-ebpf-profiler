@@ -30,6 +30,9 @@ const (
 	fieldRuntime    = 6
 	// Not in the contract yet: proposed on the RFC.
 	fieldGPUName = 8
+	// Not in the contract yet: where a MIG slice is (hw.parent and the GPU instance).
+	fieldGPUParent   = 9
+	fieldGPUInstance = 10
 
 	payloadMax = 4096
 	// GPUEvent of gpu.ebpf.c: pid, padding, then the contract's 16-byte header.
@@ -57,6 +60,8 @@ type work struct {
 	runtime       uint64
 	gpu           string
 	gpuName       string
+	gpuParent     string
+	gpuInstance   uint64
 }
 
 // Vendors by the runtime that reported the work, as hw.vendor names them.
@@ -69,12 +74,21 @@ func (w *work) gpuAttrs() attribute.Set {
 	if w.gpu == "" {
 		return attribute.Set{}
 	}
-	return attribute.NewSet(
+	attrs := []attribute.KeyValue{
 		attribute.String("hw.id", w.gpu),
 		attribute.String("hw.name", w.gpuName),
 		attribute.String("hw.vendor", vendors[w.runtime]),
 		attribute.String("hw.type", "gpu"),
-	)
+	}
+	// A MIG slice also names its GPU and GPU instance, which DCGM labels UUID and
+	// GPU_I_ID. The instance can be 0, so the parent tells a slice apart.
+	if w.gpuParent != "" {
+		attrs = append(attrs,
+			attribute.String("hw.parent", w.gpuParent),
+			attribute.Int64("nvidia.mig.gpu_instance.id", int64(w.gpuInstance)),
+		)
+	}
+	return attribute.NewSet(attrs...)
 }
 
 // decodeWork decodes a GPUEvent record of the gpu_events ring buffer.
@@ -124,6 +138,11 @@ func decodeWork(raw []byte) (work, error) {
 		case num == fieldGPUName && typ == protowire.BytesType:
 			name, _ := protowire.ConsumeBytes(value)
 			w.gpuName = string(name)
+		case num == fieldGPUParent && typ == protowire.BytesType:
+			parent, _ := protowire.ConsumeBytes(value)
+			w.gpuParent = string(parent)
+		case num == fieldGPUInstance && typ == protowire.VarintType:
+			w.gpuInstance, _ = protowire.ConsumeVarint(value)
 		}
 	}
 	return w, nil

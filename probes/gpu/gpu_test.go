@@ -148,8 +148,37 @@ func TestGPUAttributes(t *testing.T) {
 		assert.Equal(t, want, got.AsString(), k)
 	}
 
+	// A whole GPU has no parent.
+	_, ok := attrs.Value("hw.parent")
+	assert.False(t, ok)
+
 	// Work that does not name its GPU has no GPU attributes.
 	assert.Zero(t, (&launch{}).trace(&work{kind: kindKernel}, 5).SampleAttrs.Len())
+}
+
+// A GPU split into two 3g.40gb halves, as DCGM labels them
+// (UUID, GPU_I_ID), and a full-size slice, which can be GPU instance 0.
+func TestMIGAttributes(t *testing.T) {
+	for _, instance := range []uint64{0, 1, 2} {
+		var payload []byte
+		payload = protowire.AppendTag(payload, fieldGPU, protowire.BytesType)
+		payload = protowire.AppendString(payload, "MIG-ef7d1b2a-0a4b-1122-3344-556677889900")
+		payload = protowire.AppendTag(payload, fieldGPUParent, protowire.BytesType)
+		payload = protowire.AppendString(payload, "GPU-5a0c4e7b-93d2-4f6a-8b1e-2c7d9f3a6e10")
+		payload = protowire.AppendTag(payload, fieldGPUInstance, protowire.VarintType)
+		payload = protowire.AppendVarint(payload, instance)
+		w, err := decodeWork(record(7, 42, 0, kindKernel, payload))
+		require.NoError(t, err)
+
+		attrs := (&launch{pid: 7}).trace(&w, 5).SampleAttrs
+		id, _ := attrs.Value("hw.id")
+		assert.Equal(t, "MIG-ef7d1b2a-0a4b-1122-3344-556677889900", id.AsString())
+		parent, _ := attrs.Value("hw.parent")
+		assert.Equal(t, "GPU-5a0c4e7b-93d2-4f6a-8b1e-2c7d9f3a6e10", parent.AsString())
+		gi, ok := attrs.Value("nvidia.mig.gpu_instance.id")
+		assert.True(t, ok)
+		assert.Equal(t, int64(instance), gi.AsInt64())
+	}
 }
 
 func TestCheckEventProbe(t *testing.T) {
