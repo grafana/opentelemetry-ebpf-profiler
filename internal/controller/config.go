@@ -7,7 +7,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/collector/config"
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
 	"go.opentelemetry.io/ebpf-profiler/process"
-	"go.opentelemetry.io/ebpf-profiler/pyroscope/dynamicprofiling"
 	"go.opentelemetry.io/ebpf-profiler/reporter"
 )
 
@@ -25,8 +24,6 @@ type Config struct {
 	ProcessMetaEnrichers []process.MetaEnricher
 
 	Reporter reporter.Reporter
-
-	Policy dynamicprofiling.Policy
 
 	Fs *flag.FlagSet
 }

@@ -18,6 +18,7 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/internal/log"
 	"go.opentelemetry.io/ebpf-profiler/kallsyms"
 	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
+	"go.opentelemetry.io/ebpf-profiler/pyroscope/selector"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/tracer"
 )
@@ -40,6 +41,10 @@ type Config struct {
 	Threshold         float64       `mapstructure:"threshold"`
 	MinDuration       time.Duration `mapstructure:"min_duration"`
 	MaxTrackedThreads uint32        `mapstructure:"max_tracked_threads"`
+
+	// Selector limits off-CPU profiling to the selected processes (Grafana
+	// fork). Nil profiles every process.
+	Selector *selector.Selector `mapstructure:"-"`
 }
 
 // Validate implements confmap.Validator.
@@ -61,6 +66,7 @@ type probe struct {
 	threshold         uint32
 	minDuration       time.Duration
 	maxTrackedThreads uint32
+	sel               *selector.Selector
 	links             []link.Link
 }
 
@@ -77,9 +83,10 @@ func (p *probe) Load(_ context.Context, reg tracer.ProbeRegistrar, probeCtx *tra
 	}
 
 	coll, err := probeCtx.CollectionSpecWith(
-		[]string{"sched_times"},
+		append([]string{"sched_times"}, selector.MapNames...),
 		[]string{"finish_task_switch", "tracepoint__sched_switch"},
-		[]string{"off_cpu_threshold", "off_cpu_min_duration_ns", "origin_id_off_cpu"},
+		[]string{"off_cpu_threshold", "off_cpu_min_duration_ns", "origin_id_off_cpu",
+			selector.EnabledVarName},
 	)
 	if err != nil {
 		return err
@@ -108,7 +115,14 @@ func (p *probe) Load(_ context.Context, reg tracer.ProbeRegistrar, probeCtx *tra
 	}
 	defer schedMap.Close()
 
-	if err := probeCtx.RewriteMaps(coll, map[string]*cebpf.Map{"sched_times": schedMap}); err != nil {
+	probeMaps, release, err := selector.ProbeMaps(coll, p.sel)
+	if err != nil {
+		return err
+	}
+	defer release()
+	probeMaps["sched_times"] = schedMap
+
+	if err := probeCtx.RewriteMaps(coll, probeMaps); err != nil {
 		return err
 	}
 

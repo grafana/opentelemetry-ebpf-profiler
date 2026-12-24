@@ -33,7 +33,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/metrics"
 	"go.opentelemetry.io/ebpf-profiler/probes/heap"
 	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
-	"go.opentelemetry.io/ebpf-profiler/pyroscope/dynamicprofiling"
 	"go.opentelemetry.io/ebpf-profiler/rlimit"
 	"go.opentelemetry.io/ebpf-profiler/support"
 	"go.opentelemetry.io/ebpf-profiler/tracer"
@@ -268,7 +267,6 @@ func TestTraceTransmissionAndParsing(t *testing.T) {
 		FilterErrorFrames:      false,
 		SamplesPerSecond:       20,
 		MapScaleFactor:         0,
-		Policy:                 dynamicprofiling.AlwaysOnPolicy{},
 		KernelVersionCheck:     true,
 		BPFVerifierLogLevel:    0,
 		ProbabilisticInterval:  100,

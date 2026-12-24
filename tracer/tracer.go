@@ -39,7 +39,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/periodiccaller"
 	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
 	pmebpf "go.opentelemetry.io/ebpf-profiler/processmanager/ebpf"
-	"go.opentelemetry.io/ebpf-profiler/pyroscope/dynamicprofiling"
 	"go.opentelemetry.io/ebpf-profiler/reporter"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/rlimit"
@@ -55,6 +54,9 @@ const (
 	// ProbabilisticThresholdMax defines the upper bound of the probabilistic profiling
 	// threshold.
 	ProbabilisticThresholdMax = 100
+
+	// DefaultSamplesPerSecond is the default rate of the frequency based sampling.
+	DefaultSamplesPerSecond = 20
 )
 
 // PIDNamespaceTranslationMode controls which PID namespaces are translated.
@@ -270,7 +272,6 @@ type Config struct {
 	ProbabilisticInterval time.Duration
 	// ProbabilisticThreshold is the threshold for probabilistic profiling.
 	ProbabilisticThreshold uint
-	Policy                 dynamicprofiling.Policy
 	// IncludeEnvVars holds a list of environment variables that should be captured and reported
 	// from processes
 	IncludeEnvVars libpf.Set[string]
@@ -364,7 +365,6 @@ func NewTracer(ctx context.Context, cfg *Config) (*Tracer, error) {
 		KernelSymbolizer:      kernelSymbolizer,
 		FrameCacheSize:        cfg.FrameCacheSize,
 		FilterErrorFrames:     cfg.FilterErrorFrames,
-		Policy:                cfg.Policy,
 		IncludeEnvVars:        cfg.IncludeEnvVars,
 		ProcessMetaEnrichers:  cfg.ProcessMetaEnrichers,
 		Origins:               origins,
@@ -548,7 +548,8 @@ func initializeMapsAndPrograms(kmod *kallsyms.Module, cfg *Config, origins *pm.O
 	// the probe unwinders only depend on already loaded maps. Collect the load jobs
 	// of both so that all of them are verified by the kernel concurrently.
 	var perfJobs, probeJobs []progEntry
-	perfJobs, err = perfUnwinderJobs(coll, ebpfMaps["perf_progs"], tailCallProgs)
+	perfJobs, err = perfUnwinderJobs(coll, ebpfMaps["perf_progs"], tailCallProgs,
+		cfg.SamplesPerSecond > 0)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("failed to prepare perf eBPF programs: %v", err)
 	}
@@ -757,7 +758,14 @@ func loadAllMaps(coll *cebpf.CollectionSpec, cfg *Config,
 	if err != nil {
 		return fmt.Errorf("failed to determine online CPUs: %v", err)
 	}
-	ringbufSize := uint64(cfg.SamplesPerSecond * len(onlineCPUs) * support.Sizeof_TraceWithData)
+	ringbufRate := cfg.SamplesPerSecond
+	if ringbufRate == 0 {
+		// shortcut: probes share this ring buffer but their rate is unknown when it is
+		// created, as with samples_per_second > 0; size it for the default rate until
+		// probes can declare one.
+		ringbufRate = DefaultSamplesPerSecond
+	}
+	ringbufSize := uint64(ringbufRate * len(onlineCPUs) * support.Sizeof_TraceWithData)
 	adaption["trace_events"] = uint32(min(util.NextPowerOfTwo(ringbufSize), 1<<31))
 
 	for i := support.StackDeltaBucketSmallest; i <= support.StackDeltaBucketLargest; i++ {
@@ -768,7 +776,9 @@ func loadAllMaps(coll *cebpf.CollectionSpec, cfg *Config,
 	noPrealloc := probeNoPrealloc()
 
 	for mapName, mapSpec := range coll.Maps {
-		if mapName == "sched_times" || mapName == "usdt_specs" || mapName == "ext_probe_value" {
+		if mapName == "sched_times" || mapName == "usdt_specs" || mapName == "ext_probe_value" ||
+			// Grafana fork: shared by probes, see pyroscope/selector.
+			mapName == "selector_cgroups" || mapName == "selector_pids" {
 			// Probe-owned maps are created by their consuming probes on demand.
 			continue
 		}
@@ -869,8 +879,9 @@ func progSpecForJob(coll *cebpf.CollectionSpec, job ProgLoaderHelper,
 
 // perfUnwinderJobs collects the load jobs for all perf eBPF programs and their tail
 // call targets. It only prepares the jobs, it does not load anything into the kernel.
+// The sampling entry program is only needed if frequency based sampling is enabled.
 func perfUnwinderJobs(coll *cebpf.CollectionSpec, tailcallMap *cebpf.Map,
-	tailCallProgs []ProgLoaderHelper,
+	tailCallProgs []ProgLoaderHelper, samplingEnabled bool,
 ) ([]progEntry, error) {
 	progs := make([]ProgLoaderHelper, len(tailCallProgs)+3)
 	copy(progs, tailCallProgs)
@@ -890,7 +901,7 @@ func perfUnwinderJobs(coll *cebpf.CollectionSpec, tailcallMap *cebpf.Map,
 		ProgLoaderHelper{
 			Name:             "native_tracer_entry",
 			NoTailCallTarget: true,
-			Enable:           true,
+			Enable:           samplingEnabled,
 		})
 
 	jobs := make([]progEntry, 0, len(progs))
@@ -968,8 +979,9 @@ func probeUnwinderJobs(coll *cebpf.CollectionSpec, tailcallMap *cebpf.Map,
 			return nil, err
 		}
 
-		// Skip rewriting tail call maps for external perf_event based probes.
-		if unwindProg.Name != "perf_event__external" {
+		// Skip rewriting tail call maps for perf_event based probes (Grafana fork:
+		// upstream only skips perf_event__external), they use the perf unwinders.
+		if progSpec.Type != cebpf.PerfEvent {
 			// Replace the prog array for the tail calls.
 			insns := progArrayReferences(perfTailCallMapFD, progSpec.Instructions)
 			for _, ins := range insns {
@@ -1367,6 +1379,10 @@ func terminatePerfEvents(events []*perf.Event) {
 // entry point is always the native tracer. The native tracer will determine when to invoke the
 // interpreter tracers based on address range information.
 func (t *Tracer) AttachTracer(targetCPUs []int) error {
+	if t.samplesPerSecond == 0 {
+		return errors.New("frequency based sampling is disabled (samples_per_second is 0)")
+	}
+
 	tracerProg, ok := t.ebpfProgs["native_tracer_entry"]
 	if !ok {
 		return errors.New("entry program is not available")

@@ -17,7 +17,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/internal/controller"
 	"go.opentelemetry.io/ebpf-profiler/interpreter/interpreterconfig"
 	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
-	"go.opentelemetry.io/ebpf-profiler/pyroscope/dynamicprofiling"
 	"go.opentelemetry.io/ebpf-profiler/tracer"
 )
 
@@ -100,7 +99,6 @@ var (
 
 func ParseArgs() (*controller.Config, error) {
 	args := new(controller.Config)
-	args.Policy = dynamicprofiling.AlwaysOnPolicy{}
 
 	fs := flag.NewFlagSet("ebpf-profiler", flag.ExitOnError)
 

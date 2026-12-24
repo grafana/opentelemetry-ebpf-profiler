@@ -31,5 +31,6 @@ func createExtension(_ context.Context, _ extension.Settings, cfg component.Conf
 		threshold:         uint32(c.Threshold * math.MaxUint32),
 		minDuration:       c.MinDuration,
 		maxTrackedThreads: c.MaxTrackedThreads,
+		sel:               c.Selector,
 	}}, nil
 }

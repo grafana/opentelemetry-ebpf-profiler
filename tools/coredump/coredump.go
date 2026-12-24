@@ -18,7 +18,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/nativeunwind/elfunwindinfo"
 	"go.opentelemetry.io/ebpf-profiler/process"
 	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
-	"go.opentelemetry.io/ebpf-profiler/pyroscope/dynamicprofiling"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 )
 
@@ -191,7 +190,6 @@ func ExtractTraces(pr process.Process, debug bool,
 		TraceReporter:         &traceReporter,
 		StackDeltaProvider:    elfunwindinfo.NewStackDeltaProvider(),
 		FrameCacheSize:        pm.DefaultFrameCacheSize,
-		Policy:                dynamicprofiling.AlwaysOnPolicy{},
 		IncludeEnvVars:        libpf.Set[string]{},
 		Origins:               origins,
 	})

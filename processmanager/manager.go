@@ -32,7 +32,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/process/processcontext"
 	pmebpf "go.opentelemetry.io/ebpf-profiler/processmanager/ebpfapi"
 	eim "go.opentelemetry.io/ebpf-profiler/processmanager/execinfomanager"
-	"go.opentelemetry.io/ebpf-profiler/pyroscope/dynamicprofiling"
 	"go.opentelemetry.io/ebpf-profiler/reporter"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/times"
@@ -72,7 +71,6 @@ type Config struct {
 	KernelSymbolizer      *kallsyms.Symbolizer
 	FrameCacheSize        uint32
 	FilterErrorFrames     bool
-	Policy                dynamicprofiling.Policy
 	IncludeEnvVars        libpf.Set[string]
 	ProcessMetaEnrichers  []process.MetaEnricher
 	// Origins assigns origin IDs and their metadata and hooks; nil creates
@@ -84,10 +82,6 @@ type Config struct {
 // and unloading of symbols for processes. It starts background goroutines; the caller
 // must call Close to stop them.
 func New(cfg Config) (*ProcessManager, error) {
-	if cfg.Policy == nil {
-		cfg.Policy = dynamicprofiling.AlwaysOnPolicy{}
-		log.Warn("No policy specified, using AlwaysOnPolicy")
-	}
 	if cfg.Origins == nil {
 		cfg.Origins = &OriginRegistry{}
 	}
@@ -153,7 +147,6 @@ func New(cfg Config) (*ProcessManager, error) {
 		kernelSymbols:            ks,
 		metricsAddSlice:          metrics.AddSlice,
 		filterErrorFrames:        cfg.FilterErrorFrames,
-		policy:                   cfg.Policy,
 		metaEnrichers:            metaEnrichers,
 		attachedProbes:           make(map[libpf.PID]map[ProbeAttacher]libpf.Void),
 		origins:                  cfg.Origins,

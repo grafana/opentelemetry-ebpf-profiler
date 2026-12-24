@@ -1,4 +1,5 @@
 #include "bpfdefs.h"
+#include "selector.h"
 #include "tracemgmt.h"
 #include "types.h"
 
@@ -43,6 +44,12 @@ int tracepoint__sched_switch(UNUSED void *ctx)
   }
 
   if (bpf_get_prandom_u32() > off_cpu_threshold) {
+    return 0;
+  }
+
+  // Grafana fork: only selected tasks get a start time, so finish_task_switch
+  // skips the others with a failed lookup.
+  if (!selector_allows(pid)) {
     return 0;
   }
 
