@@ -26,7 +26,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/libpf"
 	"go.opentelemetry.io/ebpf-profiler/metrics"
 	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
-	"go.opentelemetry.io/ebpf-profiler/pyroscope/dynamicprofiling"
 	"go.opentelemetry.io/ebpf-profiler/tracer"
 )
 
@@ -157,7 +156,6 @@ func Test_Golabels(t *testing.T) {
 				ProbabilisticInterval:  100,
 				ProbabilisticThreshold: 100,
 				VerboseMode:            true,
-				Policy:                 dynamicprofiling.AlwaysOnPolicy{},
 				SamplingTraceHooks:     hooks,
 			})
 			require.NoError(t, err)

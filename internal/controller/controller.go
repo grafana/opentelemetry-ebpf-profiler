@@ -92,7 +92,6 @@ func (c *Controller) Start(ctx context.Context) error {
 		MaxConcurrentProgLoads:      int(c.config.MaxConcurrentProgLoads),
 		ProbabilisticInterval:       c.config.ProbabilisticInterval,
 		ProbabilisticThreshold:      c.config.ProbabilisticThreshold,
-		Policy:                      c.config.Policy,
 		IncludeEnvVars:              envVars,
 		ExecutableReporter:          c.config.ExecutableReporter,
 		BPFFSRoot:                   c.config.BPFFSRoot,

@@ -36,7 +36,6 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/process"
 	"go.opentelemetry.io/ebpf-profiler/process/processcontext"
 	"go.opentelemetry.io/ebpf-profiler/processmanager/execinfomanager"
-	"go.opentelemetry.io/ebpf-profiler/pyroscope/dynamicprofiling"
 	"go.opentelemetry.io/ebpf-profiler/reporter"
 	"go.opentelemetry.io/ebpf-profiler/support"
 	"go.opentelemetry.io/ebpf-profiler/times"
@@ -610,11 +609,6 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
 		return
 	}
 
-	if !pm.profilingEnabled(pr) {
-		log.Debugf("- PID: %d Skip profiling for", pid)
-		return
-	}
-
 	// Get current executable name
 	exe, exeErr := pr.GetExe()
 	if exeErr != nil && !os.IsNotExist(exeErr) { //nolint:staticcheck
@@ -876,34 +870,6 @@ func (pm *ProcessManager) SynchronizeProcess(pr process.Process) {
 		// Also see: Unified PID Events design doc
 		pm.ebpf.RemoveReportedPID(pid)
 	}
-}
-
-// todo create an upstream issue for this feature, without implementation suggestions
-func (pm *ProcessManager) profilingEnabled(pr process.Process) bool {
-	if pm.policy == nil {
-		// New() defaults a nil policy to AlwaysOnPolicy; this only happens for
-		// upstream tests that construct ProcessManager directly.
-		return true
-	}
-	if _, ok := pm.policy.(dynamicprofiling.AlwaysOnPolicy); ok {
-		// Optimization: skip containerId extraction for AlwaysOnPolicy - it always returns true.
-		// This also fixes compatibility with coredump tests where containerId extraction fails.
-		return true
-	}
-
-	containerID, err := process.ExtractContainerIDCached(pr.PID())
-	if err != nil {
-		containerID = ""
-		log.Debugf("Could not detect containerID for pid %d: %s", pr, err.Error())
-	}
-	enabled := pm.policy.ProfilingEnabled(pr, containerID)
-	if enabled {
-		return true
-	}
-	pm.mu.RLock()
-	defer pm.mu.RUnlock()
-	_, enabled = pm.pidToProcessInfo[pr.PID()]
-	return enabled
 }
 
 // CleanupPIDs executes a periodic synchronization of pidToProcessInfo table with system processes.
