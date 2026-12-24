@@ -22,6 +22,7 @@ import (
 	"go.opentelemetry.io/ebpf-profiler/metrics"
 	"go.opentelemetry.io/ebpf-profiler/process"
 	pm "go.opentelemetry.io/ebpf-profiler/processmanager"
+	"go.opentelemetry.io/ebpf-profiler/pyroscope/selector"
 	"go.opentelemetry.io/ebpf-profiler/reporter/samples"
 	"go.opentelemetry.io/ebpf-profiler/rlimit"
 	"go.opentelemetry.io/ebpf-profiler/support"
@@ -67,6 +68,7 @@ type Probe struct {
 	programs       map[string]*cebpf.Program
 	usdtSpecs      *cebpf.Map
 	mapScaleFactor uint
+	sel            *selector.Selector
 
 	mu          sync.Mutex
 	unloaded    bool
@@ -84,6 +86,7 @@ func New(cfg Config) (*Probe, error) {
 	return &Probe{
 		attachments:    make(map[libpf.PID]map[attachmentKey]*attachment),
 		mapScaleFactor: cfg.MapScaleFactor,
+		sel:            cfg.Selector,
 	}, nil
 }
 
@@ -159,9 +162,9 @@ func (hp *Probe) Load(_ context.Context, reg tracer.ProbeRegistrar,
 
 	// Load eBPF programs via ProbeContext.
 	coll, err := pctx.CollectionSpecWith(
-		[]string{"usdt_specs"},
+		append([]string{"usdt_specs"}, selector.MapNames...),
 		[]string{allocProgName},
-		[]string{allocOriginVar},
+		[]string{allocOriginVar, selector.EnabledVarName},
 	)
 	if err != nil {
 		return fmt.Errorf("building collection spec: %w", err)
@@ -203,7 +206,14 @@ func (hp *Probe) Load(_ context.Context, reg tracer.ProbeRegistrar,
 		_ = specMap.Close()
 	}()
 
-	if err := pctx.RewriteMaps(coll, map[string]*cebpf.Map{"usdt_specs": specMap}); err != nil {
+	probeMaps, release, err := selector.ProbeMaps(coll, hp.sel)
+	if err != nil {
+		return err
+	}
+	defer release()
+	probeMaps["usdt_specs"] = specMap
+
+	if err := pctx.RewriteMaps(coll, probeMaps); err != nil {
 		return fmt.Errorf("rewriting maps: %w", err)
 	}
 

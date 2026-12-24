@@ -779,7 +779,9 @@ func loadAllMaps(coll *cebpf.CollectionSpec, cfg *Config,
 	noPrealloc := probeNoPrealloc()
 
 	for mapName, mapSpec := range coll.Maps {
-		if mapName == "sched_times" || mapName == "usdt_specs" || mapName == "ext_probe_value" {
+		if mapName == "sched_times" || mapName == "usdt_specs" || mapName == "ext_probe_value" ||
+			// Grafana fork: shared by probes, see pyroscope/selector.
+			mapName == "selector_cgroups" || mapName == "selector_pids" {
 			// Probe-owned maps are created by their consuming probes on demand.
 			continue
 		}
@@ -980,8 +982,9 @@ func probeUnwinderJobs(coll *cebpf.CollectionSpec, tailcallMap *cebpf.Map,
 			return nil, err
 		}
 
-		// Skip rewriting tail call maps for external perf_event based probes.
-		if unwindProg.Name != "perf_event__external" {
+		// Skip rewriting tail call maps for perf_event based probes (Grafana fork:
+		// upstream only skips perf_event__external), they use the perf unwinders.
+		if progSpec.Type != cebpf.PerfEvent {
 			// Replace the prog array for the tail calls.
 			insns := progArrayReferences(perfTailCallMapFD, progSpec.Instructions)
 			for _, ins := range insns {

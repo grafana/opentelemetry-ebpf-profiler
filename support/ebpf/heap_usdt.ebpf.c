@@ -13,6 +13,7 @@
 // scanning.
 //
 #include "bpfdefs.h"
+#include "selector.h"
 #include "tracemgmt.h"
 #include "types.h"
 #include "usdt_args.h"
@@ -35,6 +36,11 @@ int uprobe_heap_alloc(struct pt_regs *ctx)
   u32 tid          = 0;
   u64 group_leader = 0;
   if (!get_pid_tgid_leader(&pid, &tid, &group_leader)) {
+    return 0;
+  }
+
+  // Grafana fork: process selection, see selector.h.
+  if (!selector_allows(pid)) {
     return 0;
   }
 

@@ -3,7 +3,11 @@
 
 package heap // import "go.opentelemetry.io/ebpf-profiler/probes/heap"
 
-import "fmt"
+import (
+	"fmt"
+
+	"go.opentelemetry.io/ebpf-profiler/pyroscope/selector"
+)
 
 const (
 	defaultMapScaleFactor = 2
@@ -13,6 +17,10 @@ const (
 // Config configures the heap profiling probe.
 type Config struct {
 	MapScaleFactor uint `mapstructure:"map_scale_factor"`
+
+	// Selector limits heap profiling to the selected processes (Grafana fork).
+	// Nil profiles every process.
+	Selector *selector.Selector `mapstructure:"-"`
 }
 
 // Validate implements confmap.Validator.
