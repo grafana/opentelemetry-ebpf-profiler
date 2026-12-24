@@ -121,19 +121,23 @@ func (c *Controller) Start(ctx context.Context) error {
 	metrics.Add(metrics.IDProcPIDStartupMs, metrics.MetricValue(time.Since(now).Milliseconds()))
 	log.Debug("Completed initial PID listing")
 
-	// Attach our tracer to the perf event
-	if err := trc.AttachTracer(c.config.PinnedCPUIDs); err != nil {
-		return fmt.Errorf("failed to attach to perf event: %w", err)
-	}
-	log.Info("Attached tracer program")
+	// Same as collector/receiver_linux.go.
+	if c.config.SamplesPerSecond > 0 {
+		// Attach our tracer to the perf event
+		if err := trc.AttachTracer(c.config.PinnedCPUIDs); err != nil {
+			return fmt.Errorf("failed to attach to perf event: %w", err)
+		}
+		log.Info("Attached tracer program")
 
-	if c.config.ProbabilisticThreshold < tracer.ProbabilisticThresholdMax {
-		trc.StartProbabilisticProfiling(ctx)
-		log.Info("Enabled probabilistic profiling")
-	} else {
-		if err := trc.EnableProfiling(); err != nil {
+		if c.config.ProbabilisticThreshold < tracer.ProbabilisticThresholdMax {
+			trc.StartProbabilisticProfiling(ctx)
+			log.Info("Enabled probabilistic profiling")
+		} else if err := trc.EnableProfiling(); err != nil {
 			return fmt.Errorf("failed to enable perf events: %w", err)
 		}
+	} else {
+		log.Info("Tracer program not attached as samples_per_second is 0, " +
+			"stack collection must be triggered externally")
 	}
 
 	if err := trc.AttachSchedMonitor(); err != nil {
