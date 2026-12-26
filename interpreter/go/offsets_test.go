@@ -52,7 +52,8 @@ func structOffsets(t *testing.T, d *dwarf.Data, name string) map[string]int64 {
 	return nil
 }
 
-// TestSchedOffsets checks the curated Sched_bp_off against a real binary's DWARF,
+// TestSchedOffsets checks the curated g.sched, g.m, g.labels, m.curg and
+// m.gsignal offsets against a real binary's DWARF,
 // covering both a mistyped offset and a version branch that routes to the wrong one.
 //
 // tools/gooffsets makes that same assertion against newly supported releases;
@@ -90,6 +91,25 @@ func TestSchedOffsets(t *testing.T) {
 		off, ok := gobuf[tc.member]
 		require.Truef(t, ok, "gobuf has no %s member", tc.member)
 		require.Equalf(t, int64(tc.got), sched+off,
+			"%s for %s does not match the binary; re-run tools/gooffsets",
+			tc.name, info.GoVersion)
+	}
+
+	m := structOffsets(t, d, "runtime.m")
+	for _, tc := range []struct {
+		fields map[string]int64
+		member string
+		got    uint32
+		name   string
+	}{
+		{g, "m", offsets.M_offset, "M_offset"},
+		{g, "labels", offsets.Labels, "Labels"},
+		{m, "curg", offsets.Curg, "Curg"},
+		{m, "gsignal", offsets.M_gsignal, "M_gsignal"},
+	} {
+		off, ok := tc.fields[tc.member]
+		require.Truef(t, ok, "no %s member", tc.member)
+		require.Equalf(t, int64(tc.got), off,
 			"%s for %s does not match the binary; re-run tools/gooffsets",
 			tc.name, info.GoVersion)
 	}

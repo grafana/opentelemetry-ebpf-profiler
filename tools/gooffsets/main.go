@@ -6,10 +6,8 @@ import (
 	"debug/elf"
 	"errors"
 	"fmt"
+	"go/version"
 	"os"
-	"strings"
-
-	"golang.org/x/mod/semver"
 )
 
 type goRuntimeOffsets struct {
@@ -26,7 +24,7 @@ type goRuntimeOffsets struct {
 	schedBpOff          uint32
 }
 
-func getOffsets(f *elf.File, version string) (*goRuntimeOffsets, error) {
+func getOffsets(f *elf.File, goVersion string) (*goRuntimeOffsets, error) {
 	d, err := f.DWARF()
 	if err != nil {
 		return nil, err
@@ -129,7 +127,7 @@ func getOffsets(f *elf.File, version string) (*goRuntimeOffsets, error) {
 		return nil, err
 	}
 
-	if semver.Compare(version, "v1.24.0") >= 0 {
+	if version.Compare(goVersion, "go1.24") >= 0 {
 		return &goRuntimeOffsets{
 			mOffset:    uint32(mOffset),
 			mGsignal:   uint32(gsignalOffset),
@@ -197,24 +195,18 @@ func open(path string) (*elf.File, string, error) {
 	return ef, bi.GoVersion, nil
 }
 
-func convertToSemver(goVersion string) string {
-	version := strings.TrimPrefix(goVersion, "go")
-
-	return "v" + version
-}
-
 func main() {
-	f, version, err := open(os.Args[1])
+	f, goVersion, err := open(os.Args[1])
 	if err != nil {
 		panic(err)
 	}
 	defer f.Close()
-	offs, err := getOffsets(f, convertToSemver(version))
+	offs, err := getOffsets(f, goVersion)
 	if err != nil {
 		panic(err)
 	}
 	fmt.Printf(`"%s": {
-`, version)
+`, goVersion)
 	fmt.Printf("\tm_offset:               %d,\n", offs.mOffset)
 	fmt.Printf("\tm_gsignal:              %d,\n", offs.mGsignal)
 	fmt.Printf("\tcurg:                   %d,\n", offs.curg)
