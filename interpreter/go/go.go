@@ -117,8 +117,8 @@ func loader(cfg Config, info *interpreter.LoaderInfo) (interpreter.Data, error) 
 		log.Debugf("file %s detected as go version %s", info.FileName(), goVersion)
 	}
 
-	if version.Compare(goVersion, "go1.28") >= 0 {
-		return nil, fmt.Errorf("unsupported Go version %s (need >= 1.13 and <= 1.27)", goVersion)
+	if version.Compare(goVersion, "go1.29") >= 0 {
+		return nil, fmt.Errorf("unsupported Go version %s (need >= 1.13 and <= 1.28)", goVersion)
 	}
 
 	pclntab, err := elfunwindinfo.NewGopclntab(file)

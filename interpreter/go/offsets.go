@@ -44,7 +44,17 @@ func getOffsets(vers string) support.GoRuntimeOffsets {
 	}
 
 	// Version enforcement takes place in the Loader function.
-	if version.Compare(vers, "go1.26") >= 0 {
+	if version.Compare(vers, "go1.28") >= 0 {
+		// go1.28 moved g.labels from 352 to 320. Measured with tools/gooffsets
+		// on go1.28rc1 binaries for amd64 and arm64; the other offsets are
+		// unchanged from go1.26.
+		offsets.Curg = 184
+		offsets.Labels = 320
+		offsets.Sched_lr_off = 88
+		offsets.Sched_bp_off = 96
+		offsets.M_gsignal = 72
+		return offsets
+	} else if version.Compare(vers, "go1.26") >= 0 {
 		offsets.Curg = 184
 		offsets.Labels = 352
 		offsets.Sched_lr_off = 88
