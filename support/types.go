@@ -346,6 +346,7 @@ type RubyProcInfo struct {
 	Current_ctx_ptr              uint64
 	Jit_start                    uint64
 	Jit_end                      uint64
+	Zjit_entry                   uint64
 	Vm_objspace                  uint16
 	Running_ec                   uint16
 	Vm_stack                     uint8
@@ -355,6 +356,7 @@ type RubyProcInfo struct {
 	Thread_vm                    uint8
 	Objspace_flags               uint8
 	Objspace_size_of_flags       uint8
+	Objspace_during_gc_bit       uint8
 	Pc                           uint8
 	Iseq                         uint8
 	Ep                           uint8
@@ -364,7 +366,7 @@ type RubyProcInfo struct {
 	Size_of_value                uint8
 	Has_objspace                 bool
 	No_native_resume             bool
-	Pad_cgo_0                    [4]byte
+	Pad_cgo_0                    [3]byte
 }
 type ThreadContextProcInfo struct {
 	Tls       TLSVarInfo
@@ -404,7 +406,7 @@ const (
 	Sizeof_NodeThreadCtx = 0x20
 
 	sizeof_PHPProcInfo           = 0x18
-	sizeof_RubyProcInfo          = 0x40
+	sizeof_RubyProcInfo          = 0x48
 	sizeof_ThreadContextProcInfo = 0x10
 )
 

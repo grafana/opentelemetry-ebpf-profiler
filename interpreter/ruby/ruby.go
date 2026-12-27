@@ -158,6 +158,10 @@ type rubyData struct {
 	// Is it possible to read the global symbol table (to symbolize cfuncs)
 	hasGlobalSymbols bool
 
+	// zjitEntryAddr is the address of the rb_zjit_entry global (Ruby 4.1+), 0 if
+	// this build has no ZJIT. The eBPF code reads it to tell if ZJIT is enabled.
+	zjitEntryAddr libpf.Address
+
 	// vmStructs reflects the Ruby internal names and offsets of named fields.
 	vmStructs struct {
 		// rb_execution_context_struct
@@ -180,6 +184,8 @@ type rubyData struct {
 		objspace struct {
 			flags         uint8
 			size_of_flags uint8
+			// bit number of flags.during_gc
+			during_gc_bit uint8
 		}
 
 		// rb_control_frame_struct
@@ -200,6 +206,13 @@ type rubyData struct {
 		iseq_constant_body struct {
 			iseq_type, encoded, size, location, insn_info_body, insn_info_size, succ_index_table uint8
 			local_iseq, size_of_iseq_constant_body                                               uint16
+			// Ruby 4.1+: the bitfield word starting with type, holding
+			// insns_info_packed, has_parent, sizes_overflowed and iseq_size_packed.
+			// https://github.com/ruby/ruby/blob/v4.1.0/vm_core.h#L632-L651
+			packed_flags uint8
+			// Ruby 4.1+: rb_iseq_variable pointer, the exact sizes follow it when
+			// sizes_overflowed is set.
+			variable uint8
 		}
 
 		// rb_iseq_location_struct
@@ -339,6 +352,7 @@ func (r *rubyData) Attach(ebpf interpreter.EbpfHandler, pid libpf.PID, bias libp
 
 		Objspace_flags:         r.vmStructs.objspace.flags,
 		Objspace_size_of_flags: r.vmStructs.objspace.size_of_flags,
+		Objspace_during_gc_bit: r.vmStructs.objspace.during_gc_bit,
 
 		Body:           r.vmStructs.iseq_struct.body,
 		Cme_method_def: r.vmStructs.rb_method_entry_struct.def,
@@ -349,6 +363,9 @@ func (r *rubyData) Attach(ebpf interpreter.EbpfHandler, pid libpf.PID, bias libp
 	}
 	if r.currentCtxPtr != 0 {
 		cdata.Current_ctx_ptr = uint64(r.currentCtxPtr + bias)
+	}
+	if r.zjitEntryAddr != 0 {
+		cdata.Zjit_entry = uint64(r.zjitEntryAddr + bias)
 	}
 
 	if err := ebpf.UpdateProcData(libpf.Ruby, pid, unsafe.Pointer(&cdata)); err != nil {
@@ -731,6 +748,9 @@ func (r *rubyInstance) getObsoleteRubyLineNo(iseqBody libpf.Address,
 // [1] https://en.wikipedia.org/wiki/Succinct_data_structure
 // [2] https://github.com/ruby/ruby/blob/5445e0435260b449decf2ac16f9d09bae3cafe72/iseq.c#L3500-L3517
 func (r *rubyInstance) getRubyLineNo(iseqBody libpf.Address, pc uint64) (uint32, error) {
+	if r.r.version >= rubyVersion(4, 1, 0) {
+		return r.getRubyLineNoV41(iseqBody, pc)
+	}
 	vms := &r.r.vmStructs
 
 	// Read the struct iseq_constant_body only once.
@@ -796,50 +816,9 @@ func (r *rubyInstance) getRubyLineNo(iseqBody libpf.Address, pc uint64) (uint32,
 		return 0, errors.New("failed to get table with line information")
 	}
 
-	// https://github.com/ruby/ruby/blob/5445e0435260b449decf2ac16f9d09bae3cafe72/iseq.c#L3500-L3517
-	var tableIndex uint32
-	if pos < uint64(vms.size_of_immediate_table) {
-		i := int(pos / 9)
-		j := int(pos % 9)
-		immPart := r.rm.Uint64(libpf.Address(succIndexTable) +
-			libpf.Address(i*int(vms.size_of_value)))
-		if immPart == 0 {
-			return 0, errors.New("failed to read immPart")
-		}
-		tableIndex = immBlockRankGet(immPart, uint32(j))
-	} else {
-		blockIndex := uint32((pos - uint64(vms.size_of_immediate_table)) / 512)
-		blockOffset := libpf.Address(blockIndex *
-			uint32(vms.succ_index_table_struct.size_of_succ_dict_block))
-
-		rank := r.rm.Uint32(libpf.Address(succIndexTable) +
-			libpf.Address(vms.succ_index_table_struct.succ_part) + blockOffset)
-		if rank == 0 {
-			return 0, errors.New("failed to read rank")
-		}
-
-		blockBitIndex := uint32((pos - uint64(vms.size_of_immediate_table)) % 512)
-		smallBlockIndex := blockBitIndex / 64
-		smallBlockOffset := libpf.Address(smallBlockIndex * uint32(vms.size_of_value))
-
-		smallBlockRanks := r.rm.Uint64(libpf.Address(succIndexTable) + blockOffset +
-			libpf.Address(vms.succ_index_table_struct.succ_part+
-				vms.succ_index_table_struct.small_block_ranks))
-		if smallBlockRanks == 0 {
-			return 0, errors.New("failed to read smallBlockRanks")
-		}
-
-		smallBlockPopcount := smallBlockRankGet(smallBlockRanks, smallBlockIndex)
-
-		blockBits := r.rm.Uint64(libpf.Address(succIndexTable) + blockOffset +
-			libpf.Address(vms.succ_index_table_struct.succ_part+
-				vms.succ_index_table_struct.block_bits) + smallBlockOffset)
-		if blockBits == 0 {
-			return 0, errors.New("failed to read blockBits")
-		}
-		popCnt := rubyPopcount64((blockBits << (63 - blockBitIndex%64)))
-
-		tableIndex = rank + smallBlockPopcount + popCnt
+	tableIndex, err := r.succIndexLookup(libpf.Address(succIndexTable), pos)
+	if err != nil {
+		return 0, err
 	}
 	tableIndex--
 
@@ -855,6 +834,169 @@ func (r *rubyInstance) getRubyLineNo(iseqBody libpf.Address, pc uint64) (uint32,
 		return 0, errors.New("failed to read lineNo")
 	}
 	return lineNo, nil
+}
+
+// Ruby 4.1 rb_iseq_constant_body bitfields, relative to packed_flags.
+// https://github.com/ruby/ruby/blob/v4.1.0/vm_core.h#L632-L651
+const (
+	rubyIseqTypeMask           = 0x1f
+	rubyIseqInsnsInfoPackedBit = 7
+	rubyIseqHasParentBit       = 21
+	rubyIseqSizesOverflowedBit = 23
+	rubyIseqSizePackedShift    = 32
+	rubyIseqSizePackedMask     = 1<<13 - 1
+
+	// offsetof(struct rb_iseq_variable_with_sizes, sizes.iseq_size)
+	rubyIseqVariableIseqSize = 48
+	// offsetof(struct iseq_insn_info, entries)
+	rubyInsnInfoEntries = 8
+	// offsetof(struct rb_iseq_location_struct, first_lineno)
+	rubyIseqLocationFirstLineno = 16
+	// VM_INSN_LINENO_SHIFT
+	rubyInsnLinenoShift = 48
+)
+
+// getRubyLineNoV41 mirrors calc_pos of Ruby 4.1 for a cfp pc.
+// https://github.com/ruby/ruby/blob/v4.1.0/vm_backtrace.c#L42-L87
+//
+// With insns_info_packed, each opcode slot of iseq_encoded keeps in its top 16
+// bits the line of the previous instruction relative to first_lineno (slot 0
+// keeps the line of the last one), see rb_iseq_previous_lineno. Otherwise the
+// line table is in struct iseq_insn_info, followed by the node ids and the
+// succinct index table.
+// https://github.com/ruby/ruby/blob/v4.1.0/iseq.c#L1270-L1405
+// https://github.com/ruby/ruby/blob/v4.1.0/iseq.c#L3005-L3110
+func (r *rubyInstance) getRubyLineNoV41(iseqBody libpf.Address, pc uint64) (uint32, error) {
+	vms := &r.r.vmStructs
+	body := &vms.iseq_constant_body
+
+	blob := make([]byte, body.size_of_iseq_constant_body)
+	if err := r.rm.Read(iseqBody, blob); err != nil {
+		return 0, fmt.Errorf("failed to read iseq_constant_body: %v", err)
+	}
+	iseqEncoded := npsr.Uint64(blob, uint(body.encoded))
+	firstLineno := int32(npsr.Uint32(blob,
+		uint(body.location)+rubyIseqLocationFirstLineno))
+	flags := npsr.Uint64(blob, uint(body.packed_flags))
+
+	iseqSize := (flags >> rubyIseqSizePackedShift) & rubyIseqSizePackedMask
+	if flags&(1<<rubyIseqSizesOverflowedBit) != 0 {
+		variable := libpf.Address(npsr.Uint64(blob, uint(body.variable)))
+		if variable == 0 {
+			return 0, errors.New("failed to read iseq variable")
+		}
+		iseqSize = uint64(r.rm.Uint32(variable + rubyIseqVariableIseqSize))
+	}
+	if iseqEncoded == 0 || iseqSize == 0 || pc < iseqEncoded {
+		return 0, fmt.Errorf("pc 0x%x outside of iseq 0x%x", pc, iseqEncoded)
+	}
+	pos := (pc - iseqEncoded) / uint64(vms.size_of_value)
+	if pos > iseqSize {
+		return 0, fmt.Errorf("pc 0x%x past the end of iseq 0x%x", pc, iseqEncoded)
+	}
+
+	if flags&(1<<rubyIseqInsnsInfoPackedBit) != 0 {
+		if pos == 0 {
+			// Ruby decodes the first instruction's length to find the slot
+			// holding its line, which needs the instruction table. A pc at the
+			// start of the iseq is rare, report the first line instead.
+			return uint32(firstLineno), nil
+		}
+		slotIdx := pos
+		if pos == iseqSize {
+			slotIdx = 0
+		}
+		slot := r.rm.Uint64(libpf.Address(iseqEncoded) +
+			libpf.Address(slotIdx*uint64(vms.size_of_value)))
+		delta := int16(slot >> rubyInsnLinenoShift)
+		return uint32(firstLineno + int32(delta)), nil
+	}
+
+	if pos != 0 {
+		pos--
+	}
+	info := libpf.Address(npsr.Uint64(blob, uint(body.insn_info_body)))
+	if info == 0 {
+		return 0, errors.New("failed to get table with line information")
+	}
+	size := r.rm.Uint32(info)
+	nodeIDsSize := r.rm.Uint32(info + 4)
+	util.AtomicUpdateMaxUint32(&r.maxSize, size)
+	entrySize := uint64(vms.iseq_insn_info_entry.size_of_iseq_insn_info_entry)
+	switch {
+	case size == 0:
+		return 0, errors.New("failed to read size")
+	case size == 1:
+		return r.rm.Uint32(info + rubyInsnInfoEntries), nil
+	case size > rubyInsnInfoSizeLimit:
+		return 0, nil
+	}
+	indexOffset := (rubyInsnInfoEntries + uint64(size)*entrySize + uint64(nodeIDsSize) + 7) &^ 7
+	tableIndex, err := r.succIndexLookup(info+libpf.Address(indexOffset), pos)
+	if err != nil {
+		return 0, err
+	}
+	if tableIndex == 0 || tableIndex > size {
+		return 0, fmt.Errorf("invalid line table index %d of %d", tableIndex, size)
+	}
+	lineNo := r.rm.Uint32(info + rubyInsnInfoEntries +
+		libpf.Address(uint64(tableIndex-1)*entrySize))
+	if lineNo == 0 {
+		return 0, errors.New("failed to read lineNo")
+	}
+	return lineNo, nil
+}
+
+// succIndexLookup implements Ruby's succ_index_lookup, returning the number of
+// line table entries whose position is <= pos.
+// https://github.com/ruby/ruby/blob/5445e0435260b449decf2ac16f9d09bae3cafe72/iseq.c#L3500-L3517
+func (r *rubyInstance) succIndexLookup(succIndexTable libpf.Address, pos uint64) (uint32, error) {
+	vms := &r.r.vmStructs
+	var tableIndex uint32
+	if pos < uint64(vms.size_of_immediate_table) {
+		i := int(pos / 9)
+		j := int(pos % 9)
+		immPart := r.rm.Uint64(succIndexTable +
+			libpf.Address(i*int(vms.size_of_value)))
+		if immPart == 0 {
+			return 0, errors.New("failed to read immPart")
+		}
+		tableIndex = immBlockRankGet(immPart, uint32(j))
+	} else {
+		blockIndex := uint32((pos - uint64(vms.size_of_immediate_table)) / 512)
+		blockOffset := libpf.Address(blockIndex *
+			uint32(vms.succ_index_table_struct.size_of_succ_dict_block))
+
+		rank := r.rm.Uint32(succIndexTable +
+			libpf.Address(vms.succ_index_table_struct.succ_part) + blockOffset)
+		if rank == 0 {
+			return 0, errors.New("failed to read rank")
+		}
+
+		blockBitIndex := uint32((pos - uint64(vms.size_of_immediate_table)) % 512)
+		smallBlockIndex := blockBitIndex / 64
+		smallBlockOffset := libpf.Address(smallBlockIndex * uint32(vms.size_of_value))
+
+		smallBlockRanks := r.rm.Uint64(succIndexTable + blockOffset +
+			libpf.Address(vms.succ_index_table_struct.succ_part+
+				vms.succ_index_table_struct.small_block_ranks))
+		if smallBlockRanks == 0 {
+			return 0, errors.New("failed to read smallBlockRanks")
+		}
+
+		smallBlockPopcount := smallBlockRankGet(smallBlockRanks, smallBlockIndex)
+
+		blockBits := r.rm.Uint64(succIndexTable + blockOffset +
+			libpf.Address(vms.succ_index_table_struct.succ_part+
+				vms.succ_index_table_struct.block_bits) + smallBlockOffset)
+		if blockBits == 0 {
+			return 0, errors.New("failed to read blockBits")
+		}
+		popCnt := rubyPopcount64((blockBits << (63 - blockBitIndex%64)))
+
+		tableIndex = rank + smallBlockPopcount + popCnt
+	}
+	return tableIndex, nil
 }
 
 // Aims to implement the same logic as rb_profile_frame_classpath
@@ -937,6 +1079,10 @@ func (r *rubyInstance) id2str(originalId uint64) (libpf.String, error) {
 	ids := r.rm.Ptr(r.globalSymbolsAddr + libpf.Address(vms.rb_symbols_t.ids))
 	idx := serial / idEntryUnit
 
+	if r.r.version >= rubyVersion(4, 1, 0) {
+		return r.id2strV41(ids, serial)
+	}
+
 	flags := r.rm.Uint64(ids)
 
 	var idsPtr libpf.Address
@@ -984,7 +1130,64 @@ func (r *rubyInstance) id2str(originalId uint64) (libpf.String, error) {
 	return symbolName, err
 }
 
+// Ruby 4.1 symbol table layout.
+// https://github.com/ruby/ruby/blob/v4.1.0/symbol.c#L161-L221
+// https://github.com/ruby/ruby/blob/v4.1.0/include/ruby/internal/core/rtypeddata.h
+const (
+	// offsetof(struct RTypedData, type) and offsetof(struct RTypedData, data)
+	rtypeddataType = 24
+	rtypeddataData = 32
+	// TYPED_DATA_EMBEDDED
+	rtypeddataEmbedded = 1
+	// sizeof(rb_darray_meta_t)
+	rbDarrayMetaSize = 16
+	// sizeof(struct sym_id_entry), and offsetof(struct sym_id_entry, str)
+	symIDEntrySize = 16
+	symIDEntryStr  = 8
+)
+
+// rtypeddataGetData mirrors RTYPEDDATA_GET_DATA.
+func (r *rubyInstance) rtypeddataGetData(obj libpf.Address) libpf.Address {
+	if r.rm.Uint64(obj+rtypeddataType)&rtypeddataEmbedded != 0 {
+		return obj + rtypeddataData
+	}
+	return r.rm.Ptr(obj + rtypeddataData)
+}
+
+// id2strV41 mirrors get_id_serial_entry of Ruby 4.1: ruby_global_symbols.ids is
+// a TypedData wrapping a struct id_entry_dir whose entries are TypedData
+// buckets, each wrapping an rb_darray of ID_ENTRY_UNIT struct sym_id_entry.
+func (r *rubyInstance) id2strV41(ids libpf.Address, serial uint64) (libpf.String, error) {
+	if ids == 0 {
+		return libpf.NullString, errors.New("symbol table ids is not set")
+	}
+	dir := r.rtypeddataGetData(ids)
+	capa := r.rm.Uint64(dir)
+	entries := r.rm.Ptr(dir + 8)
+	idx := serial / idEntryUnit
+	if entries == 0 || idx >= capa {
+		return libpf.NullString, fmt.Errorf("invalid idx %d, directory capacity %d", idx, capa)
+	}
+	bucket := r.rm.Ptr(entries + libpf.Address(idx*8))
+	if bucket == 0 {
+		return libpf.NullString, fmt.Errorf("no symbol bucket for idx %d", idx)
+	}
+	darray := r.rtypeddataGetData(bucket)
+	if darray == 0 {
+		return libpf.NullString, fmt.Errorf("no symbol entries for idx %d", idx)
+	}
+	entry := darray + rbDarrayMetaSize + libpf.Address((serial%idEntryUnit)*symIDEntrySize)
+	stringPtr := r.rm.Ptr(entry + symIDEntryStr)
+	if stringPtr == 0 {
+		return libpf.NullString, fmt.Errorf("no string for symbol serial %d", serial)
+	}
+	return r.getStringCached(stringPtr, r.readRubyString)
+}
+
 func (r *rubyInstance) readIseqBody(iseqBody, pc libpf.Address, frameAddrType uint8) (*rubyIseq, error) {
+	if r.r.version >= rubyVersion(4, 1, 0) {
+		return r.readIseqBodyV41(iseqBody, frameAddrType)
+	}
 	vms := &r.r.vmStructs
 
 	// Read contiguous pointer values into a buffer to be more efficient
@@ -1036,6 +1239,69 @@ func (r *rubyInstance) readIseqBody(iseqBody, pc libpf.Address, frameAddrType ui
 	return &rubyIseq{
 		label:          iseqLabel,
 		baseLabel:      iseqBaseLabel,
+		methodName:     methodName,
+		sourceFileName: sourceFileName,
+	}, nil
+}
+
+// readIseqBodyV41 reads the labels of a Ruby 4.1 iseq body. 4.1 dropped
+// location.base_label: rb_iseq_base_label and rb_iseq_method_name use the label
+// of the local iseq, found in the parent link that follows bodies with
+// has_parent set.
+// https://github.com/ruby/ruby/blob/v4.1.0/iseq.c#L2218-L2251
+// https://github.com/ruby/ruby/blob/v4.1.0/vm_core.h#L962-L981
+func (r *rubyInstance) readIseqBodyV41(iseqBody libpf.Address, frameAddrType uint8) (*rubyIseq, error) {
+	vms := &r.r.vmStructs
+	body := &vms.iseq_constant_body
+
+	dataBytes := make([]byte, vms.iseq_location_struct.size_of_iseq_location_struct)
+	if err := r.rm.Read(iseqBody+libpf.Address(body.location), dataBytes); err != nil {
+		return &rubyIseq{}, fmt.Errorf("failed to read iseq location data, %v", err)
+	}
+
+	sourceFileNamePtr := npsr.Ptr(dataBytes, uint(vms.iseq_location_struct.pathobj))
+	sourceFileName, err := r.getStringCached(sourceFileNamePtr, r.readPathObjRealPath)
+	if err != nil {
+		log.Debugf("Failed to get source file name %v", err)
+	}
+
+	iseqLabelPtr := npsr.Ptr(dataBytes, uint(vms.iseq_location_struct.label))
+	iseqLabel, err := r.getStringCached(iseqLabelPtr, r.readRubyString)
+	if err != nil {
+		log.Debugf("Failed to get source label (iseq@0x%08x) %d, %v", iseqBody, frameAddrType, err)
+		return &rubyIseq{}, err
+	}
+
+	localBody := iseqBody
+	localFlags := r.rm.Uint32(iseqBody + libpf.Address(body.packed_flags))
+	if localFlags&(1<<rubyIseqHasParentBit) != 0 {
+		localIseq := r.rm.Ptr(iseqBody + libpf.Address(body.local_iseq))
+		if localIseq != 0 {
+			if b := r.rm.Ptr(localIseq + libpf.Address(vms.iseq_struct.body)); b != 0 {
+				localBody = b
+			}
+		}
+	}
+
+	baseLabel := iseqLabel
+	var methodName libpf.String
+	if localBody != iseqBody {
+		localLabelPtr := r.rm.Ptr(localBody +
+			libpf.Address(body.location+vms.iseq_location_struct.label))
+		baseLabel, err = r.getStringCached(localLabelPtr, r.readRubyString)
+		if err != nil {
+			log.Debugf("Failed to get local iseq label (iseq@0x%08x) %d, %v", iseqBody, frameAddrType, err)
+			return &rubyIseq{}, err
+		}
+		localFlags = r.rm.Uint32(localBody + libpf.Address(body.packed_flags))
+	}
+	if localFlags&rubyIseqTypeMask == iseqTypeMethod {
+		methodName = baseLabel
+	}
+
+	return &rubyIseq{
+		label:          iseqLabel,
+		baseLabel:      baseLabel,
 		methodName:     methodName,
 		sourceFileName: sourceFileName,
 	}, nil
@@ -1427,6 +1693,36 @@ func (r *rubyInstance) GetAndResetMetrics() ([]metrics.Metric, error) {
 	}, nil
 }
 
+// lookupRubySymbol looks up a symbol in .dynsym, then in .symtab.
+func lookupRubySymbol(ef *pfelf.File, name libpf.SymbolName) (libpf.SymbolValue, bool) {
+	if addr, err := ef.LookupSymbolAddress(name); err == nil && addr != 0 {
+		return addr, true
+	}
+	var addr libpf.SymbolValue
+	_ = ef.VisitSymbols(func(s libpf.Symbol) bool {
+		if s.Name == name {
+			addr = s.Address
+			return false
+		}
+		return true
+	})
+	return addr, addr != 0
+}
+
+// rubyHasJIT reports if Ruby was built with YJIT or ZJIT, which adds the
+// jit_entry field in front of rb_iseq_constant_body on Ruby 4.1. Both export
+// a global that exists only when they are compiled in.
+// https://github.com/ruby/ruby/blob/v4.1.0/yjit.h
+// https://github.com/ruby/ruby/blob/v4.1.0/zjit.h
+func rubyHasJIT(ef *pfelf.File) bool {
+	for _, name := range []libpf.SymbolName{"rb_yjit_enabled_p", "rb_zjit_entry"} {
+		if _, ok := lookupRubySymbol(ef, name); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // determineRubyVersion looks for the symbol ruby_version and extracts version
 // information from its value.
 func determineRubyVersion(ef *pfelf.File) (uint32, error) {
@@ -1478,9 +1774,10 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo,
 	// Reason for lowest supported version:
 	// - Ruby 2.5 is still commonly used at time of writing this code.
 	//   https://www.jetbrains.com/lp/devecosystem-2020/ruby/
-	// Reason for maximum supported version 4.0.x:
-	// - Ruby 4.0 was released December 2025 with ZJIT and redesigned Ractor Port API
-	minVer, maxVer := rubyVersion(2, 5, 0), rubyVersion(4, 1, 0)
+	// Reason for maximum supported version 4.1.x:
+	// - Ruby 4.1 was released December 2026; its offsets were verified against
+	//   v4.1.0. Newer releases need their struct layouts checked first.
+	minVer, maxVer := rubyVersion(2, 5, 0), rubyVersion(4, 2, 0)
 	if version < minVer || version >= maxVer {
 		return nil, fmt.Errorf("unsupported Ruby %d.%d.%d (need >= %d.%d.%d and <= %d.%d.%d)",
 			(version>>16)&0xff, (version>>8)&0xff, version&0xff,
@@ -1623,6 +1920,15 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo,
 		vms.rclass_and_rb_classext_t.classext = 24
 		vms.rb_classext_struct.as_singleton_class_attached_object = 112
 		vms.rb_classext_struct.classpath = 128
+	case version >= rubyVersion(4, 1, 0) && version < rubyVersion(4, 2, 0):
+		// rb_classext_struct lost a field before the `as` union in 4.1.
+		// https://github.com/ruby/ruby/blob/v4.1.0/internal/class.h
+		rid.hasClassPath = true
+		rid.rubyFlSingleton = libpf.Address(RUBY_FL_USER1)
+
+		vms.rclass_and_rb_classext_t.classext = 24
+		vms.rb_classext_struct.as_singleton_class_attached_object = 104
+		vms.rb_classext_struct.classpath = 112
 	default:
 		rid.hasClassPath = true
 		rid.rubyFlSingleton = libpf.Address(RUBY_FL_USER1)
@@ -1645,6 +1951,9 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo,
 		rid.lastOpId = 170
 	case version < rubyVersion(4, 1, 0):
 		rid.lastOpId = 171
+	case version < rubyVersion(4, 2, 0):
+		// tLAST_OP_ID of v4.1.0
+		rid.lastOpId = 174
 	default:
 		rid.lastOpId = 170
 	}
@@ -1705,6 +2014,27 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo,
 			vms.vm_struct.gc_objspace += 8
 		}
 		vms.objspace.flags = 28
+	case version >= rubyVersion(4, 1, 0) && version < rubyVersion(4, 2, 0):
+		// Ruby 4.1 gives each Ractor its own objspace (rb_ractor_struct.objspace);
+		// rb_vm_struct.gc only keeps the global objspace and zombie lists. A
+		// global GC sets during_gc on every Ractor's objspace, so the objspace
+		// of the sampled thread's Ractor tells if a GC runs. The eBPF reads
+		// ec->thread_ptr->ractor->objspace->flags through the thread_vm and
+		// vm_objspace offsets.
+		// https://github.com/ruby/ruby/blob/v4.1.0/ractor_core.h
+		// https://github.com/ruby/ruby/blob/v4.1.0/gc/default/default.c
+		rid.hasObjspace = true
+		vms.thread_struct.vm = 24 // rb_thread_struct.ractor
+		if runtime.GOARCH == "amd64" {
+			vms.vm_struct.gc_objspace = 656
+		} else {
+			// Not verified: amd64 plus the two 8 bytes larger pthread
+			// mutexes (rb_ractor_sync.lock, rb_thread_sched.lock_) before it.
+			vms.vm_struct.gc_objspace = 672
+		}
+		vms.objspace.flags = 28
+		// user_gc_disabled was added before during_gc.
+		vms.objspace.during_gc_bit = 6
 	default:
 		rid.hasObjspace = true
 		vms.objspace.flags = 20
@@ -1716,6 +2046,9 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo,
 	}
 
 	vms.objspace.size_of_flags = 4
+	if vms.objspace.during_gc_bit == 0 {
+		vms.objspace.during_gc_bit = 5
+	}
 
 	vms.control_frame_struct.pc = 0
 	vms.control_frame_struct.iseq = 16
@@ -1737,6 +2070,10 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo,
 		vms.control_frame_struct.size_of_control_frame_struct = 56
 	}
 	vms.iseq_struct.body = 16
+	if version >= rubyVersion(4, 1, 0) {
+		// https://github.com/ruby/ruby/blob/v4.1.0/vm_core.h#L940
+		vms.iseq_struct.body = 8
+	}
 
 	vms.iseq_constant_body.iseq_type = 0
 	vms.iseq_constant_body.size = 4
@@ -1779,6 +2116,35 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo,
 		// 304 is the size without them and the "common" size regardless of config.
 		// It is safer to set this to the smaller value, especially since the highest field we actually access is much lower
 		vms.iseq_constant_body.size_of_iseq_constant_body = 304
+	case version >= rubyVersion(4, 1, 0) && version < rubyVersion(4, 2, 0):
+		// Ruby 4.1 shrank rb_iseq_constant_body to 144 bytes, see
+		// https://github.com/ruby/ruby/blob/v4.1.0/vm_core.h#L571-L657
+		// - jit_entry moved first and exists only in builds with YJIT or ZJIT,
+		//   shifting every later field by a pointer.
+		// - The sizes are bitfields, see packed_flags.
+		// - insns_info is a single pointer (or inline bytes). With
+		//   insns_info_packed the line numbers live in the high bits of
+		//   iseq_encoded's opcode slots, see getRubyLineNoV41.
+		// - parent and local iseq moved out into a rb_iseq_parent_link that
+		//   follows the body only when has_parent is set.
+		var jitEntrySize uint8
+		if rubyHasJIT(ef) {
+			jitEntrySize = 8
+		}
+		body := &vms.iseq_constant_body
+		body.encoded = jitEntrySize
+		body.location = 32 + jitEntrySize
+		body.insn_info_body = 72 + jitEntrySize
+		body.variable = 112 + jitEntrySize
+		body.packed_flags = 120 + jitEntrySize
+		body.iseq_type = body.packed_flags
+		body.size_of_iseq_constant_body = 136 + uint16(jitEntrySize)
+		// rb_iseq_body_and_parent_link.parent_link.local_iseq
+		body.local_iseq = body.size_of_iseq_constant_body + 8
+		// Not used on 4.1.
+		body.size = 0
+		body.insn_info_size = 0
+		body.succ_index_table = 0
 	default: // 3.3.x and 3.5.x have the same values
 		vms.iseq_constant_body.insn_info_body = 112
 		vms.iseq_constant_body.insn_info_size = 128
@@ -1793,6 +2159,13 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo,
 	vms.iseq_location_struct.base_label = 8
 	vms.iseq_location_struct.label = 16
 	vms.iseq_location_struct.size_of_iseq_location_struct = 24
+	if version >= rubyVersion(4, 1, 0) {
+		// base_label was dropped in 4.1, it is the label of the local iseq.
+		// https://github.com/ruby/ruby/blob/v4.1.0/iseq.c#L2218-L2232
+		vms.iseq_location_struct.base_label = 0
+		vms.iseq_location_struct.label = 8
+		vms.iseq_location_struct.size_of_iseq_location_struct = 16
+	}
 
 	switch {
 	case version < rubyVersion(2, 6, 0):
@@ -1804,6 +2177,14 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo,
 	case version < rubyVersion(3, 1, 0):
 		// The position field was removed from this struct with
 		// https://github.com/ruby/ruby/commit/295838e6eb1d063c64f7cde5bbbd13c7768908fd
+		vms.iseq_insn_info_entry.position = 0
+		vms.iseq_insn_info_entry.size_of_position = 0
+		vms.iseq_insn_info_entry.line_no = 0
+		vms.iseq_insn_info_entry.size_of_line_no = 4
+		vms.iseq_insn_info_entry.size_of_iseq_insn_info_entry = 8
+	case version >= rubyVersion(4, 1, 0):
+		// node_id moved out of the entries into a separate stream in 4.1.
+		// https://github.com/ruby/ruby/blob/v4.1.0/vm_core.h#L425-L428
 		vms.iseq_insn_info_entry.position = 0
 		vms.iseq_insn_info_entry.size_of_position = 0
 		vms.iseq_insn_info_entry.line_no = 0
@@ -1852,7 +2233,16 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo,
 	vms.rb_symbols_t.ids = 16
 
 	if version >= rubyVersion(3, 0, 0) {
-		if version >= rubyVersion(4, 0, 0) {
+		if version >= rubyVersion(4, 1, 0) {
+			// https://github.com/ruby/ruby/blob/v4.1.0/ractor_core.h
+			if runtime.GOARCH == "amd64" {
+				vms.rb_ractor_struct.running_ec = 0x1d0
+			} else {
+				// Not verified: amd64 plus the two 8 bytes larger pthread
+				// mutexes (rb_ractor_sync.lock, rb_thread_sched.lock_) before it.
+				vms.rb_ractor_struct.running_ec = 0x1e0
+			}
+		} else if version >= rubyVersion(4, 0, 0) {
 			// Ruby 4.0+ redesigned rb_ractor_sync with Port-based API.
 			// Offsets determined via GDB analysis of rb_ractor_struct.
 			if runtime.GOARCH == "amd64" {
@@ -1880,6 +2270,13 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo,
 			} else {
 				vms.rb_ractor_struct.running_ec = 0x218
 			}
+		}
+	}
+
+	if version >= rubyVersion(4, 1, 0) {
+		// With ZJIT enabled, control frames keep their pc and iseq in a JITFrame.
+		if addr, ok := lookupRubySymbol(ef, "rb_zjit_entry"); ok {
+			rid.zjitEntryAddr = libpf.Address(addr)
 		}
 	}
 

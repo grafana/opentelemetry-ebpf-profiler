@@ -115,6 +115,9 @@ typedef enum ErrorCode {
   // cannot resume native unwinding
   ERR_RUBY_JIT_NATIVE_RESUME_UNSUPPORTED = 3034,
 
+  // Ruby: Unable to read the ZJIT state or the JITFrame of a control frame
+  ERR_RUBY_READ_ZJIT_FRAME = 3035,
+
   // Native: Unable to find the code section in the stack delta page info map
   ERR_NATIVE_LOOKUP_TEXT_SECTION = 4000,
 

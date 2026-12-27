@@ -516,9 +516,15 @@ typedef struct RubyProcInfo {
   // JIT regions, for detecting if a native PC was JIT
   u64 jit_start, jit_end;
 
+  // Address of the rb_zjit_entry global (Ruby 4.1+), 0 if absent. ZJIT is enabled
+  // when the pointer stored there is non-NULL, and then a control frame with a
+  // non-NULL jit_return keeps its real pc and iseq in a JITFrame instead.
+  u64 zjit_entry;
+
   // Offsets and sizes of Ruby internal structs
 
-  // rb_vm_struct offsets
+  // Offset of the objspace pointer in the struct reached through thread_vm:
+  // rb_vm_struct.gc.objspace up to Ruby 4.0, rb_ractor_struct.objspace on 4.1+.
   u16 vm_objspace;
 
   // rb_ractor_struct offset:
@@ -527,11 +533,14 @@ typedef struct RubyProcInfo {
   // rb_execution_context_struct offsets:
   u8 vm_stack, vm_stack_size, cfp, thread_ptr;
 
-  // rb_thread_struct offsets
+  // rb_thread_struct offsets: rb_thread_struct.vm up to Ruby 4.0,
+  // rb_thread_struct.ractor on 4.1+ (each Ractor owns its objspace).
   u8 thread_vm;
 
   // rb_objspace offsets
   u8 objspace_flags, objspace_size_of_flags;
+  // Bit number of flags.during_gc in the objspace flags word.
+  u8 objspace_during_gc_bit;
 
   // rb_control_frame_struct offsets:
   u8 pc, iseq, ep, size_of_control_frame_struct;
