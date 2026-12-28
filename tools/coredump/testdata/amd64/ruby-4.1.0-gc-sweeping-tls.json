@@ -1,0 +1,96 @@
+{
+  "coredump-ref": "8f6563ff7dbae795b5ff4fc2e245a75059a4b565995d48f32dd42c588e4e5d03",
+  "interpreters": {
+    "python": {},
+    "perl": {},
+    "php": {},
+    "hotspot": {},
+    "ruby": {
+      "disable_ec_fallback": true
+    },
+    "v8": {},
+    "dotnet": {},
+    "go": {
+      "labels": {},
+      "symbolization": {}
+    },
+    "beam": {},
+    "luajit": {},
+    "thread_context": {}
+  },
+  "threads": [
+    {
+      "lwp": 5882,
+      "frames": [
+        "libruby.so.4.1.0+0x1b6200",
+        "libruby.so.4.1.0+0x1b6891",
+        "libruby.so.4.1.0+0x1b35bc",
+        "libruby.so.4.1.0+0x1b72e1",
+        "libruby.so.4.1.0+0x1b94fa",
+        "libruby.so.4.1.0+0x36d8aa",
+        "libruby.so.4.1.0+0x2c75f2",
+        "libruby.so.4.1.0+0x3ef82c",
+        "(sweeping)+0 in <gc>:0",
+        "(garbage collection)+0 in <gc>:0"
+      ]
+    },
+    {
+      "lwp": 5896,
+      "frames": [
+        "libc.so.6+0x9a5ae",
+        "libc.so.6+0x8f227",
+        "libc.so.6+0x8f26c",
+        "libc.so.6+0x1107ac",
+        "libruby.so.4.1.0+0x385167",
+        "libc.so.6+0x9273a",
+        "libc.so.6+0x11032f"
+      ]
+    }
+  ],
+  "modules": [
+    {
+      "ref": "6d567d53e895273ca14a1f9dc164fc6c8d39aed2f60aa46a733c2784228915f3",
+      "local-path": "/usr/lib/x86_64-linux-gnu/libm.so.6"
+    },
+    {
+      "ref": "436788729ab71d794a66954d62e930c723e624587f39beb2f4f86ff1000b1d29",
+      "local-path": "/usr/lib/x86_64-linux-gnu/libcrypt.so.1.1.0"
+    },
+    {
+      "ref": "d15e1585c6c267296459570c8ac217ca9123044bcd4e896d2f686b32333445d2",
+      "local-path": "/usr/lib/x86_64-linux-gnu/libgmp.so.10.5.0"
+    },
+    {
+      "ref": "6c13931760210e8b391b63a337dfe4071346c4ad6e3827694edb7b6989bb16dd",
+      "local-path": "/usr/lib/x86_64-linux-gnu/libz.so.1.3.1"
+    },
+    {
+      "ref": "b2df024c2ba0a5885e975534a53531a4af5294a1427deb5518ceea2280e8fdd5",
+      "local-path": "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+    },
+    {
+      "ref": "99cf756fc8902b6acc3f9724af6fd3def0b4244d8328fd2154ab3cb98adb2cdf",
+      "local-path": "/usr/local/bin/ruby"
+    },
+    {
+      "ref": "130e34366160ef6053d48fa2f940e8669bcc168270927eb7b501e42899457ec0",
+      "local-path": "/usr/local/lib/ruby/4.1.0/x86_64-linux/enc/trans/transdb.so"
+    },
+    {
+      "ref": "e8568dd348f719e332a296d29300c9ac4d9eae3c55f48de43cadf33539cd6b77",
+      "local-path": "/usr/local/lib/ruby/4.1.0/x86_64-linux/enc/encdb.so"
+    },
+    {
+      "ref": "30c61ab012a4241bed033725a09b61f5fdd3bb7df95ee852d0b096520524c7af",
+      "local-path": "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1"
+    },
+    {
+      "ref": "c66a84daaeb6dc9e981282f22685037ba36914860f749c45dff6ab4273f4ffde",
+      "local-path": "/usr/lib/x86_64-linux-gnu/libc.so.6"
+    },
+    {
+      "ref": "827ec1ef1ca66c6a3b2acd62882b14a556504d52d12da18d4ad303eda26ecacd",
+      "local-path": "/usr/local/lib/libruby.so.4.1.0"
+    }
+  ]
+}
