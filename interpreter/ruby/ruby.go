@@ -2028,8 +2028,9 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo,
 		if runtime.GOARCH == "amd64" {
 			vms.vm_struct.gc_objspace = 656
 		} else {
-			// Not verified: amd64 plus the two 8 bytes larger pthread
-			// mutexes (rb_ractor_sync.lock, rb_thread_sched.lock_) before it.
+			// Measured from the DWARF of the arm64 libruby.so.4.1.0 in the
+			// official ruby:4.1 image: two pthread mutexes before it are
+			// 8 bytes larger than on amd64.
 			vms.vm_struct.gc_objspace = 672
 		}
 		vms.objspace.flags = 28
@@ -2238,8 +2239,8 @@ func loader(ebpf interpreter.EbpfHandler, info *interpreter.LoaderInfo,
 			if runtime.GOARCH == "amd64" {
 				vms.rb_ractor_struct.running_ec = 0x1d0
 			} else {
-				// Not verified: amd64 plus the two 8 bytes larger pthread
-				// mutexes (rb_ractor_sync.lock, rb_thread_sched.lock_) before it.
+				// Measured from the DWARF of the arm64 libruby.so.4.1.0 in the
+				// official ruby:4.1 image.
 				vms.rb_ractor_struct.running_ec = 0x1e0
 			}
 		} else if version >= rubyVersion(4, 0, 0) {
