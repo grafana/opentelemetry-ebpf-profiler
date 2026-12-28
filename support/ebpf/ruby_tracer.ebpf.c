@@ -57,8 +57,20 @@ BPF_RODATA_VAR(bool, ruby_skip_native_resume, false)
 #define VM_FRAME_MAGIC_CFUNC 0x55550001
 
 // https://github.com/ruby/ruby/blob/v3_4_5/gc/default/default.c#L459-L464
+// The during_gc bit number is version dependent (bit 5 up to 4.0, bit 6 on 4.1
+// where user_gc_disabled was added before it), see objspace_during_gc_bit.
 #define GC_MODE_MASK 0x00000003 // bits 0-1 (2 bits for mode)
-#define GC_DURING_GC (1 << 5)   // bit 5
+
+// Ruby 4.1 ZJIT: cfp->jit_return value marking a C method frame, whose JITFrame
+// (rb_zjit_c_frame) has a NULL pc and iseq.
+// https://github.com/ruby/ruby/blob/v4.1.0/zjit.h
+#define ZJIT_JIT_RETURN_C_FRAME 0x1
+
+// Ruby 4.1 zjit_jit_frame_t, the fields before stack_map.
+typedef struct zjit_jit_frame {
+  const void *pc;
+  const void *iseq;
+} zjit_jit_frame_t;
 
 // Save on read ops by reading the whole control frame struct
 // as technically this reads too much memory
@@ -69,7 +81,7 @@ typedef struct rb_control_frame_struct {
   void *_self;             // cfp[3] / block[0]
   const void *ep;          // cfp[4] / block[1]
   const void *_block_code; // cfp[5] / block[2] -- iseq, ifunc, or forwarded block handler
-  void *_jit_return;       // cfp[6] -- return address for JIT code
+  void *jit_return;        // cfp[6] -- return address for JIT code
   void *_padding;          // cfp[7] / VALUE *bp_check if compiled with VM_DEBUG_BP_CHECK
 } rb_control_frame_t;
 
@@ -109,7 +121,7 @@ gc_check(const RubyProcInfo *rubyinfo, const void *current_ctx_addr, bool *is_gc
     return ERR_RUBY_READ_OBJSPACE_FLAGS;
   }
 
-  if (gc_flags & GC_DURING_GC) {
+  if (gc_flags & (1U << (rubyinfo->objspace_during_gc_bit & 31))) {
     *is_gc   = true;
     *gc_mode = (u8)gc_flags & GC_MODE_MASK;
   } else {
@@ -141,7 +153,11 @@ push_ruby(UnwindState *state, Trace *trace, u8 frame_type, u64 file, u64 line, u
 // It checks if it is a cframe, looks for a callable method entry, or else
 // pushes a bare iseq.
 static EBPF_INLINE ErrorCode read_ruby_frame(
-  PerCPURecord *record, const RubyProcInfo *rubyinfo, void *stack_ptr, int *next_unwinder)
+  PerCPURecord *record,
+  const RubyProcInfo *rubyinfo,
+  void *stack_ptr,
+  bool zjit_enabled,
+  int *next_unwinder)
 {
   Trace *trace     = &record->trace;
   // Type of frame we found and are pushing
@@ -169,8 +185,32 @@ static EBPF_INLINE ErrorCode read_ruby_frame(
     increment_metric(metricID_UnwindRubyErrReadStackPtr);
     return ERR_RUBY_READ_STACK_PTR;
   }
-  current_ep = (void *)control_frame.ep;
-  pc         = (u64)control_frame.pc;
+  current_ep           = (void *)control_frame.ep;
+  pc                   = (u64)control_frame.pc;
+  const void *cfp_iseq = control_frame.iseq;
+
+  // With ZJIT enabled (Ruby 4.1+), a frame with a non-NULL jit_return has stale
+  // pc and iseq fields; the live ones are in its JITFrame, see CFP_PC/CFP_ISEQ in
+  // https://github.com/ruby/ruby/blob/v4.1.0/zjit.h
+  if (zjit_enabled && control_frame.jit_return) {
+    if ((u64)control_frame.jit_return == ZJIT_JIT_RETURN_C_FRAME) {
+      pc       = 0;
+      cfp_iseq = NULL;
+    } else {
+      const void *jit_frame_ptr;
+      zjit_jit_frame_t jit_frame;
+      if (
+        bpf_probe_read_user(
+          &jit_frame_ptr,
+          sizeof(jit_frame_ptr),
+          (void *)control_frame.jit_return - sizeof(void *)) ||
+        bpf_probe_read_user(&jit_frame, sizeof(jit_frame), jit_frame_ptr)) {
+        return ERR_RUBY_READ_ZJIT_FRAME;
+      }
+      pc       = (u64)jit_frame.pc;
+      cfp_iseq = jit_frame.iseq;
+    }
+  }
 
   // Read the vm env from the 'base' ep
   if (bpf_probe_read_user(
@@ -188,12 +228,11 @@ static EBPF_INLINE ErrorCode read_ruby_frame(
 
   if (!cfunc) {
     // Read the control frame iseq so we can get the line number
-    if (control_frame.iseq == NULL) {
+    if (cfp_iseq == NULL) {
       increment_metric(metricID_UnwindRubyErrInvalidIseq);
       return ERR_RUBY_INVALID_ISEQ;
     }
-    if (bpf_probe_read_user(
-          &iseq_addr, sizeof(iseq_addr), (void *)(control_frame.iseq + rubyinfo->body))) {
+    if (bpf_probe_read_user(&iseq_addr, sizeof(iseq_addr), (void *)(cfp_iseq + rubyinfo->body))) {
       increment_metric(metricID_UnwindRubyErrReadIseqBody);
       return ERR_RUBY_READ_ISEQ_BODY;
     }
@@ -481,8 +520,19 @@ static EBPF_INLINE ErrorCode walk_ruby_stack(
     }
   }
 
+  // ZJIT is enabled when rb_zjit_entry is non-NULL, see rb_zjit_enabled_p in
+  // https://github.com/ruby/ruby/blob/v4.1.0/zjit.h
+  bool zjit_enabled = false;
+  if (rubyinfo->zjit_entry) {
+    u64 zjit_entry = 0;
+    if (bpf_probe_read_user(&zjit_entry, sizeof(zjit_entry), (void *)rubyinfo->zjit_entry)) {
+      return ERR_RUBY_READ_ZJIT_FRAME;
+    }
+    zjit_enabled = zjit_entry != 0;
+  }
+
   for (u64 i = 0; i < FRAMES_PER_WALK_RUBY_STACK; ++i) {
-    error = read_ruby_frame(record, rubyinfo, stack_ptr, next_unwinder);
+    error = read_ruby_frame(record, rubyinfo, stack_ptr, zjit_enabled, next_unwinder);
     if (error != ERR_OK)
       return error;
 
